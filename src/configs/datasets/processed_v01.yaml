@@ -1,0 +1,70 @@
+dataset:
+  name: credit_applications
+  schema: processed
+  version: v01
+  table: credit_applications_train_v01
+  source: PostgreSQL
+  target: good_credit_risk
+  id_columns:
+  - id
+  feature_engineering:
+    version: v01
+    status: deterministic_features_added
+    parent_dataset: processed.v00
+    steps:
+    - name: age_gt_50
+      rule: age_in_years > 50
+    - name: age_group
+      rule: '[18,35), [35,50), [50,100)'
+      rank_feature: age_group_rank
+      rank_order:
+        18-34: 0
+        35-49: 1
+        50+: 2
+    - name: log_credit_amount
+      rule: natural_log(credit_amount + 1)
+    - name: credit_amount_group
+      rule: '[0,4000], (4000,11000], (11000,20000]'
+      rank_feature: credit_amount_group_rank
+      rank_order:
+        0-4000: 0
+        4000-11000: 1
+        11000-20000: 2
+    - name: credit_history_group
+      rule: Fixed mapping to groups A, B, C
+      mapping:
+        no credits taken/ all credits paid back duly: A
+        all credits at this bank paid back duly: A
+        delay in paying off in the past: B
+        existing credits paid back duly till now: B
+        critical account/ other credits existing (not at this bank): C
+      rank_feature: credit_history_group_rank
+      rank_order:
+        C: 0
+        B: 1
+        A: 2
+      caveat: The grouping was motivated by target rates observed on the full training
+        dataset. It is not recalculated inside CV folds; CV estimates may therefore
+        be somewhat optimistic.
+    - name: installment_rate_group
+      rule: 1-2 versus 3-4
+      rank_feature: installment_rate_group_rank
+      rank_order:
+        1-2: 0
+        3-4: 1
+    created_features:
+    - age_gt_50
+    - age_group
+    - age_group_rank
+    - log_credit_amount
+    - credit_amount_group
+    - credit_amount_group_rank
+    - credit_history_group
+    - credit_history_group_rank
+    - installment_rate_group
+    - installment_rate_group_rank
+    modified_features: []
+    removed_features: []
+    notes: Original columns are preserved. duration_in_years is not created; duration_in_month
+      remains available. Ordinal group ranks are stored as numeric values. Model-level
+      scaling, encoding, and feature selection remain in model definitions.

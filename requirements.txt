@@ -1,0 +1,29 @@
+# Data acquisition and processing
+kagglehub==1.0.2
+pandas==2.3.3
+numpy==2.2.6
+scipy==1.15.3
+
+# Database
+SQLAlchemy==2.0.44
+psycopg2-binary==2.9.13
+python-dotenv==1.2.2
+
+# Machine learning
+scikit-learn==1.7.2
+
+# Experiment tracking
+mlflow==3.14.0
+
+# Visualization and analysis
+matplotlib==3.10.6
+seaborn==0.13.2
+
+# Configuration
+PyYAML==6.0.3
+
+# Interactive analysis
+ipython==8.30.0
+
+# Interactive development environment
+jupyterlab==4.4.7

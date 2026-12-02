@@ -1,0 +1,25 @@
+# Manifest for the baseline processed dataset.
+# Future feature-engineered datasets should receive their own manifest
+# (for example processed_v01.yaml), documenting the FE lineage and steps.
+dataset:
+  name: credit_applications
+  schema: processed
+  version: v00
+  table: credit_applications_train_v00
+  source: PostgreSQL
+  target: good_credit_risk
+  id_columns:
+    - id
+  feature_engineering:
+    version: none
+    status: baseline_no_feature_engineering
+    parent_dataset: raw.credit_applications_train
+    steps: []
+    created_features: []
+    modified_features: []
+    removed_features: []
+    notes: >-
+      processed.v00 is the baseline copy of the raw training dataset.
+      No dataset-level feature engineering transformations are registered.
+      Scaling, encoding, and other model-specific preprocessing are tracked
+      separately from this manifest.

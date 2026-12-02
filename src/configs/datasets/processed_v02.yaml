@@ -1,0 +1,107 @@
+dataset:
+  name: credit_applications
+  schema: processed
+  version: v02
+  table: credit_applications_train_v02
+  source: PostgreSQL
+  target: good_credit_risk
+  id_columns:
+  - id
+  feature_engineering:
+    version: v02
+    status: deterministic_features_added
+    parent_dataset: processed.v01
+    steps:
+    - name: savings_account_rank
+      rule: Rank known savings intervals from low to high.
+      mapping:
+        ' ... < 100 DM': 0
+        100 <= ... < 500 DM: 1
+        500 <= ... < 1000 DM: 2
+        '... >= 1000 DM': 3
+      special_category: unknown/ no savings account
+      special_category_rank: null
+      indicator: is_unknown_or_no_savings
+    - name: present_employment_since_rank
+      rule: Rank employment-tenure intervals from low to high.
+      mapping:
+        '... < 1 year': 0
+        1 <= ... < 4 years: 1
+        4 <= ... < 7 years: 2
+        .. >= 7 years: 3
+      special_category: unemployed
+      special_category_rank: null
+      indicator: is_unemployed
+    - name: personal_status_and_sex_group_rank
+      rule: Combine the two male partnered-status categories, then rank the three
+        groups.
+      group_mapping:
+        'male : single': male_single
+        'male : married/widowed': male_partnered_or_previously_partnered
+        'male : divorced/separated': male_partnered_or_previously_partnered
+        'female : divorced/separated/married': female_partnered_or_previously_partnered
+      rank_mapping:
+        male_single: 0
+        male_partnered_or_previously_partnered: 1
+        female_partnered_or_previously_partnered: 2
+    - name: property_rank
+      rule: Conceptual order from less to more financial backing.
+      mapping:
+        unknown / no property: 0
+        car or other: 1
+        building society savings agreement / life insurance: 2
+        real estate: 3
+    - name: housing_own
+      rule: own = 1; rent or for free = 0.
+      mapping:
+        own: 1
+        rent: 0
+        for free: 0
+    - name: job_rank
+      rule: Conceptual occupational order from lower to higher qualification.
+      mapping:
+        unemployed / unskilled - non-resident: 0
+        unskilled - resident: 1
+        skilled employee / official: 2
+        management / self-employed /highly qualified employee / officer: 3
+    - name: other_debtors_or_guarantors_rank
+      rule: guarantor -> none -> co-applicant.
+      mapping:
+        guarantor: 0
+        none: 1
+        co-applicant: 2
+    - name: other_installment_plans_rank
+      rule: none -> stores -> bank.
+      mapping:
+        none: 0
+        stores: 1
+        bank: 2
+    - name: status_of_existing_checking_account_rank
+      rule: Fixed rank based on previously observed GCR.
+      mapping:
+        no checking account: 0
+        '... >= 200 DM / salary assignments for at least 1 year': 1
+        0 <= ... < 200 DM: 2
+        '... < 0 DM': 3
+      caveat: This ordering uses target-rate information observed before cross-validation.
+        It is not recalculated within CV folds and may make CV estimates optimistic.
+    created_features:
+    - savings_account_rank
+    - is_unknown_or_no_savings
+    - present_employment_since_rank
+    - is_unemployed
+    - personal_status_and_sex_group
+    - personal_status_and_sex_group_rank
+    - property_rank
+    - housing_own
+    - job_rank
+    - other_debtors_or_guarantors_rank
+    - other_installment_plans_rank
+    - status_of_existing_checking_account_rank
+    modified_features: []
+    removed_features: []
+    notes: All source columns and v01 features are preserved. Ordinal ranks are stored
+      as numeric values. Special categories for savings and employment have null ranks
+      and separate indicators. Purpose remains nominal for model-level encoding. Model-level
+      scaling, encoding, and feature selection remain in model definitions. No scaling
+      is performed here.

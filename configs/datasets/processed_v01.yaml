@@ -1,0 +1,49 @@
+dataset:
+  name: credit_applications
+  schema: processed
+  version: v01
+  table: credit_applications_train_v01
+  source: PostgreSQL
+  target: good_credit_risk
+  id_columns:
+  - id
+  feature_engineering:
+    version: v01
+    status: deterministic_features_added
+    parent_dataset: processed.v00
+    steps:
+    - name: age_gt_50
+      rule: age_in_years > 50
+    - name: age_group
+      rule: '[18,35), [35,50), [50,100)'
+    - name: log_credit_amount
+      rule: natural_log(credit_amount + 1)
+    - name: credit_amount_group
+      rule: '[0,4000], (4000,11000], (11000,20000]'
+    - name: credit_history_group
+      rule: Fixed mapping to groups A, B, C
+      mapping:
+        no credits taken/ all credits paid back duly: A
+        all credits at this bank paid back duly: A
+        delay in paying off in the past: B
+        existing credits paid back duly till now: B
+        critical account/ other credits existing (not at this bank): C
+      caveat: The grouping was motivated by target rates observed on the full training
+        dataset. It is not recalculated inside CV folds; CV estimates may therefore
+        be somewhat optimistic.
+    - name: duration_in_years
+      rule: duration_in_month / 12
+    - name: installment_rate_group
+      rule: 1-2 versus 3-4
+    created_features:
+    - age_gt_50
+    - age_group
+    - log_credit_amount
+    - credit_amount_group
+    - credit_history_group
+    - duration_in_years
+    - installment_rate_group
+    modified_features: []
+    removed_features: []
+    notes: Original columns are preserved. Model-level scaling, encoding, and feature
+      selection remain in model definitions.
