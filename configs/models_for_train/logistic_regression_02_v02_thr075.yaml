@@ -1,0 +1,44 @@
+name: logistic_regression_02_v02_thr075
+
+model:
+  class: LogisticRegressionModel02
+  params:
+    class_weight: balanced
+    C: 1.0
+    max_iter: 1000
+    random_state: 42
+
+dataset:
+  schema: processed
+  version: v02
+  target: good_credit_risk
+  id_columns:
+    - id
+
+features:
+  - duration_in_month
+  - credit_amount
+  - log_credit_amount
+  - age_in_years
+  - installment_rate_in_percentage_of_disposable_income
+  - present_residence_since
+  - number_of_existing_credits_at_this_bank
+  - number_of_people_being_liable_to_provide_maintenance_for
+  - savings_account_rank
+  - present_employment_since_rank
+  - personal_status_and_sex_group_rank
+  - property_rank
+  - job_rank
+  - other_debtors_or_guarantors_rank
+  - other_installment_plans_rank
+  - is_unknown_or_no_savings
+  - is_unemployed
+  - housing_own
+  - age_gt_50
+  - status_of_existing_checking_account
+  - credit_history
+  - purpose
+  - telephone
+  - foreign_worker
+
+threshold: 0.75

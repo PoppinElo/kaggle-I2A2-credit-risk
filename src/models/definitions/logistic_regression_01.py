@@ -39,20 +39,75 @@ class LogisticRegressionModel01:
         "foreign_worker",
     ]
 
-    def __init__(self, params: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        params: dict[str, Any] | None = None,
+        features: list[str] | None = None,
+    ):
         self.params = params or {}
+        self.available_features = (
+            self.NUMERIC_FEATURES
+            + self.ORDINAL_FEATURES
+            + self.CATEGORICAL_FEATURES
+        )
+        self.features = (
+            self.available_features.copy()
+            if features is None
+            else list(features)
+        )
+        self._validate_features()
+
+    def _validate_features(self) -> None:
+        """Valida que la selección de features sea válida."""
+        if not self.features:
+            raise ValueError("La lista de features no puede estar vacía.")
+        if len(self.features) != len(set(self.features)):
+            raise ValueError("La lista de features contiene duplicados.")
+
+        unknown_features = set(self.features) - set(self.available_features)
+        if unknown_features:
+            raise ValueError(
+                f"Features no reconocidas por {self.__class__.__name__}: "
+                f"{sorted(unknown_features)}"
+            )
+
+    def _get_selected_features(self, feature_group: list[str]) -> list[str]:
+        """Devuelve las features seleccionadas pertenecientes a un grupo."""
+        return [
+            feature
+            for feature in feature_group
+            if feature in self.features
+        ]
 
     def build(self) -> Pipeline:
-        preprocessor = ColumnTransformer(
-            transformers=[
-                ("numeric", StandardScaler(), self.NUMERIC_FEATURES),
-                ("ordinal", MinMaxScaler(), self.ORDINAL_FEATURES),
+        """Construye el pipeline usando únicamente las features seleccionadas."""
+        transformers = []
+
+        numeric_features = self._get_selected_features(self.NUMERIC_FEATURES)
+        ordinal_features = self._get_selected_features(self.ORDINAL_FEATURES)
+        categorical_features = self._get_selected_features(
+            self.CATEGORICAL_FEATURES
+        )
+
+        if numeric_features:
+            transformers.append(
+                ("numeric", StandardScaler(), numeric_features)
+            )
+        if ordinal_features:
+            transformers.append(
+                ("ordinal", MinMaxScaler(), ordinal_features)
+            )
+        if categorical_features:
+            transformers.append(
                 (
                     "categorical",
                     OneHotEncoder(handle_unknown="ignore"),
-                    self.CATEGORICAL_FEATURES,
-                ),
-            ],
+                    categorical_features,
+                )
+            )
+
+        preprocessor = ColumnTransformer(
+            transformers=transformers,
             remainder="drop",
         )
 
