@@ -22,7 +22,7 @@ mlflow.db
 mlflow.db-*
 
 # Generated experiment outputs
-outputs/cross_validation/
+outputs
 
 # IDE
 .vscode/
