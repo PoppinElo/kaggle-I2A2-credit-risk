@@ -1,180 +1,286 @@
+"""Logistic regression definition for processed_v02.
+
+Terminology:
+- inputs: original columns read from the dataset;
+- transformed_features: columns created by preprocessing;
+- features: transformed columns passed to the classifier;
+- selected_inputs: original columns whose transformed representations are retained.
+"""
+
+from inspect import signature
 from typing import Any
 
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import (
-    MinMaxScaler,
-    OneHotEncoder,
-    StandardScaler,
-)
+from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 
 from src.models.cores import build_logistic_regression
 
 
-class LogisticRegressionModel02:
-    """Regresión logística con features de processed_v02.
+class TransformedFeatureSelector(BaseEstimator, TransformerMixin):
+    """Select transformed columns by transformed name and/or original input."""
 
-    Utiliza ranks conceptuales, indicadores binarios y variables
-    categóricas nominales. Excluye rankings construidos directamente
-    a partir del GCR global para evitar leakage en validación cruzada.
+    def __init__(
+        self,
+        features: list[str] | None = None,
+        selected_inputs: list[str] | None = None,
+        input_groups: dict[str, list[str]] | None = None,
+    ):
+        self.features = features
+        self.selected_inputs = selected_inputs
+        self.input_groups = input_groups
+
+    def _build_mapping(self, available: list[str]) -> dict[str, str]:
+        mapping = {}
+        groups = self.input_groups or {}
+        categorical_inputs = groups.get("categorical", [])
+        all_groups = {
+            transformer: columns
+            for transformer, columns in groups.items()
+        }
+        for feature in available:
+            matched = False
+            for transformer, columns in all_groups.items():
+                if transformer == "categorical":
+                    for input_name in sorted(columns, key=len, reverse=True):
+                        prefix = f"categorical__{input_name}_"
+                        if feature.startswith(prefix):
+                            mapping[feature] = input_name
+                            matched = True
+                            break
+                else:
+                    for input_name in columns:
+                        if feature == f"{transformer}__{input_name}":
+                            mapping[feature] = input_name
+                            matched = True
+                            break
+                if matched:
+                    break
+        return mapping
+
+    def fit(self, X, y=None):
+        if not hasattr(X, "columns"):
+            raise TypeError(
+                "TransformedFeatureSelector expects a pandas DataFrame. "
+                "Keep pandas output enabled in the preprocessing stage."
+            )
+
+        available = list(X.columns)
+        if len(available) != len(set(available)):
+            raise ValueError("Preprocessing produced duplicated feature names.")
+
+        mapping = self._build_mapping(available)
+        if self.selected_inputs is not None:
+            unknown_inputs = [
+                name for name in self.selected_inputs
+                if name not in {value for value in mapping.values()}
+            ]
+            if unknown_inputs:
+                raise ValueError(
+                    "Requested selected_inputs did not generate transformed "
+                    f"features in this training fold: {unknown_inputs}. "
+                    "Check the original input names and preprocessing schema."
+                )
+            input_selected = [
+                feature for feature in available
+                if mapping.get(feature) in set(self.selected_inputs)
+            ]
+        else:
+            input_selected = available.copy()
+
+        if self.features is not None:
+            requested = list(self.features)
+            if self.selected_inputs is not None:
+                requested_set = set(input_selected)
+                outside = [name for name in requested if name not in requested_set]
+                if outside:
+                    raise ValueError(
+                        "`features` and `selected_inputs` cannot be combined "
+                        "unless every transformed feature belongs to a selected input. "
+                        f"Features outside selected_inputs: {outside}"
+                    )
+        else:
+            requested = input_selected
+
+        if not requested:
+            raise ValueError("At least one transformed feature must be selected.")
+        if len(requested) != len(set(requested)):
+            raise ValueError("Selected transformed features must be unique.")
+
+        unknown = [name for name in requested if name not in available]
+        if unknown:
+            raise ValueError(
+                "Requested transformed features were not generated by the "
+                f"preprocessor: {unknown}. Available features: {available}"
+            )
+
+        self.available_features_ = available
+        self.selected_features_ = requested
+        self.feature_input_mapping_ = mapping
+        self.feature_names_in_ = available
+        self.n_features_in_ = len(available)
+        return self
+
+    def transform(self, X):
+        if not hasattr(self, "selected_features_"):
+            raise RuntimeError("TransformedFeatureSelector must be fitted first.")
+        missing = [name for name in self.selected_features_ if name not in X.columns]
+        if missing:
+            raise ValueError(f"Input is missing fitted transformed features: {missing}")
+        return X.loc[:, self.selected_features_]
+
+    def get_feature_names_out(self, input_features=None):
+        if not hasattr(self, "selected_features_"):
+            raise RuntimeError("TransformedFeatureSelector must be fitted first.")
+        return list(self.selected_features_)
+
+
+class LogisticRegressionModel02:
+    """Logistic regression with explicit original-input/feature separation.
+
+    `features` selects transformed feature names. `selected_inputs` selects
+    original dataset columns and automatically retains every transformed
+    column generated from those inputs. The two options are mutually exclusive.
     """
 
-    NUMERIC_FEATURES = [
-        "duration_in_month",
-        "credit_amount",
-        "log_credit_amount",
-        "age_in_years",
+    NUMERIC_INPUTS = [
+        "duration_in_month", "credit_amount", "log_credit_amount", "age_in_years",
     ]
-
-    ORDINAL_FEATURES = [
+    ORDINAL_INPUTS = [
         "installment_rate_in_percentage_of_disposable_income",
         "present_residence_since",
         "number_of_existing_credits_at_this_bank",
         "number_of_people_being_liable_to_provide_maintenance_for",
     ]
-
-    RANK_FEATURES = [
-        "savings_account_rank",
-        "present_employment_since_rank",
-        "personal_status_and_sex_group_rank",
-        "property_rank",
-        "job_rank",
-        "other_debtors_or_guarantors_rank",
-        "other_installment_plans_rank",
+    RANK_INPUTS = [
+        "savings_account_rank", "present_employment_since_rank",
+        "personal_status_and_sex_group_rank", "property_rank", "job_rank",
+        "other_debtors_or_guarantors_rank", "other_installment_plans_rank",
     ]
-
-    BINARY_FEATURES = [
-        "is_unknown_or_no_savings",
-        "is_unemployed",
-        "housing_own",
-        "age_gt_50",
+    BINARY_INPUTS = [
+        "is_unknown_or_no_savings", "is_unemployed", "housing_own", "age_gt_50",
     ]
-
-    CATEGORICAL_FEATURES = [
-        "status_of_existing_checking_account",
-        "credit_history",
-        "purpose",
-        "telephone",
-        "foreign_worker",
+    CATEGORICAL_INPUTS = [
+        "status_of_existing_checking_account", "credit_history", "purpose",
+        "telephone", "foreign_worker",
     ]
 
     def __init__(
         self,
         params: dict[str, Any] | None = None,
         features: list[str] | None = None,
+        selected_inputs: list[str] | None = None,
     ):
-        self.params = params or {}
-
-        # All features declared by the model.
-        self.available_features = self._get_all_features()
-
-        # Features actually selected for this instance.
-        self.features = (
-            self.available_features.copy()
-            if features is None
-            else list(features)
+        self.params = {} if params is None else params.copy()
+        self.inputs = self._get_all_inputs()
+        self.available_inputs = self.inputs.copy()
+        self.features = None if features is None else list(features)
+        self.selected_inputs = (
+            None if selected_inputs is None else list(selected_inputs)
         )
+        self._validate_selection()
 
-        self._validate_features()
-
-    def _get_all_features(self) -> list[str]:
+    @classmethod
+    def _get_all_inputs(cls) -> list[str]:
         groups = [
-            self.NUMERIC_FEATURES,
-            self.ORDINAL_FEATURES,
-            self.RANK_FEATURES,
-            self.BINARY_FEATURES,
-            self.CATEGORICAL_FEATURES,
+            cls.NUMERIC_INPUTS, cls.ORDINAL_INPUTS, cls.RANK_INPUTS,
+            cls.BINARY_INPUTS, cls.CATEGORICAL_INPUTS,
         ]
+        return [name for group in groups for name in group]
 
-        return [
-            feature
-            for group in groups
-            for feature in group
+    @classmethod
+    def get_input_groups(cls) -> dict[str, list[str]]:
+        return {
+            "numeric": cls.NUMERIC_INPUTS,
+            "ordinal": cls.ORDINAL_INPUTS,
+            "rank": cls.RANK_INPUTS,
+            "binary": cls.BINARY_INPUTS,
+            "categorical": cls.CATEGORICAL_INPUTS,
+        }
+
+    def _validate_selection(self) -> None:
+        if self.features is not None and self.selected_inputs is not None:
+            raise ValueError("Use either `features` or `selected_inputs`, not both.")
+        for label, values in (
+            ("features", self.features),
+            ("selected_inputs", self.selected_inputs),
+        ):
+            if values is not None:
+                if not values:
+                    raise ValueError(f"At least one {label} value must be selected.")
+                if len(values) != len(set(values)):
+                    raise ValueError(f"Selected {label} values must be unique.")
+        if self.selected_inputs is not None:
+            unknown = [name for name in self.selected_inputs if name not in self.inputs]
+            if unknown:
+                raise ValueError(
+                    f"Unknown original input(s) in selected_inputs: {unknown}. "
+                    f"Available inputs: {self.inputs}"
+                )
+
+    @staticmethod
+    def _make_one_hot_encoder() -> OneHotEncoder:
+        kwargs = {"handle_unknown": "ignore"}
+        if "sparse_output" in signature(OneHotEncoder).parameters:
+            kwargs["sparse_output"] = False
+        else:
+            kwargs["sparse"] = False
+        return OneHotEncoder(**kwargs)
+
+    def build_preprocessor(self) -> ColumnTransformer:
+        transformers = [
+            ("numeric", StandardScaler(), self.NUMERIC_INPUTS),
+            ("ordinal", MinMaxScaler(), self.ORDINAL_INPUTS),
+            ("rank", Pipeline([
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", MinMaxScaler()),
+            ]), self.RANK_INPUTS),
+            ("binary", "passthrough", self.BINARY_INPUTS),
+            ("categorical", self._make_one_hot_encoder(), self.CATEGORICAL_INPUTS),
         ]
-
-    def _validate_features(self) -> None:
-        if not self.features:
-            raise ValueError("At least one feature must be selected.")
-
-        if len(self.features) != len(set(self.features)):
-            raise ValueError("Selected features must be unique.")
-
-        invalid_features = [
-            feature
-            for feature in self.features
-            if feature not in self.available_features
-        ]
-
-        if invalid_features:
-            raise ValueError(
-                f"Unknown features for this model: {invalid_features}"
-            )
-
-    def build(self) -> Pipeline:
-
-        numeric_features = [
-            f for f in self.NUMERIC_FEATURES if f in self.features
-        ]
-        ordinal_features = [
-            f for f in self.ORDINAL_FEATURES if f in self.features
-        ]
-        rank_features = [
-            f for f in self.RANK_FEATURES if f in self.features
-        ]
-        binary_features = [
-            f for f in self.BINARY_FEATURES if f in self.features
-        ]
-        categorical_features = [
-            f for f in self.CATEGORICAL_FEATURES if f in self.features
-        ]
-
-        transformers = []
-
-        if numeric_features:
-            transformers.append((
-                "numeric",
-                StandardScaler(),
-                numeric_features,
-            ))
-
-        if ordinal_features:
-            transformers.append((
-                "ordinal",
-                MinMaxScaler(),
-                ordinal_features,
-            ))
-
-        if rank_features:
-            transformers.append((
-                "rank",
-                Pipeline([
-                    ("imputer", SimpleImputer(strategy="median")),
-                    ("scaler", MinMaxScaler()),
-                ]),
-                rank_features,
-            ))
-
-        if binary_features:
-            transformers.append((
-                "binary",
-                "passthrough",
-                binary_features,
-            ))
-
-        if categorical_features:
-            transformers.append((
-                "categorical",
-                OneHotEncoder(handle_unknown="ignore"),
-                categorical_features,
-            ))
-
         preprocessor = ColumnTransformer(
             transformers=transformers,
             remainder="drop",
+            sparse_threshold=0.0,
+            verbose_feature_names_out=True,
         )
+        preprocessor.set_output(transform="pandas")
+        return preprocessor
 
+    def build(self) -> Pipeline:
         return Pipeline([
-            ("preprocessor", preprocessor),
+            ("preprocessor", self.build_preprocessor()),
+            ("feature_selector", TransformedFeatureSelector(
+                features=self.features,
+                selected_inputs=self.selected_inputs,
+                input_groups=self.get_input_groups(),
+            )),
             ("classifier", build_logistic_regression(self.params)),
         ])
+
+    @staticmethod
+    def get_feature_input_mapping(
+        fitted_preprocessor: ColumnTransformer,
+    ) -> dict[str, str]:
+        """Map each transformed feature name to its original input column."""
+        mapping: dict[str, str] = {}
+        for transformer_name, transformer, columns in fitted_preprocessor.transformers_:
+            if transformer_name == "remainder" or transformer == "drop":
+                continue
+            input_columns = list(columns)
+            if transformer_name == "categorical":
+                generated_names = transformer.get_feature_names_out(input_columns).tolist()
+                cursor = 0
+                for input_name, category_values in zip(
+                    input_columns, transformer.categories_
+                ):
+                    count = len(category_values)
+                    for generated in generated_names[cursor:cursor + count]:
+                        mapping[f"{transformer_name}__{generated}"] = input_name
+                    cursor += count
+            else:
+                for input_name in input_columns:
+                    mapping[f"{transformer_name}__{input_name}"] = input_name
+        return mapping

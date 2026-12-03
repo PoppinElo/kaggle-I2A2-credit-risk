@@ -1,0 +1,111 @@
+experiment:
+  name: credit-risk
+
+  cv:
+    n_splits: 5
+    shuffle: true
+    random_state: 42
+
+  scoring:
+    beta: 0.5
+
+  thresholds:
+    values:
+      - 0.10
+      - 0.15
+      - 0.20
+      - 0.25
+      - 0.30
+      - 0.35
+      - 0.40
+      - 0.45
+      - 0.50
+      - 0.55
+      - 0.60
+      - 0.65
+      - 0.70
+      - 0.75
+      - 0.80
+      - 0.85
+      - 0.90
+      - 0.95
+
+models:
+  - name: logistic_regression_02_balanced
+    params:
+      C: 1.0
+      max_iter: 1000
+      random_state: 42
+      class_weight: balanced
+
+  - name: logistic_regression_02_balanced_selected
+    params:
+      C: 1.0
+      max_iter: 1000
+      random_state: 42
+      class_weight: balanced
+    features:
+      - numeric__duration_in_month
+      - numeric__credit_amount
+      - numeric__log_credit_amount
+      - numeric__age_in_years
+      - ordinal__installment_rate_in_percentage_of_disposable_income
+      - ordinal__number_of_existing_credits_at_this_bank
+      - ordinal__number_of_people_being_liable_to_provide_maintenance_for
+      - rank__savings_account_rank
+      - rank__present_employment_since_rank
+      - rank__personal_status_and_sex_group_rank
+      - rank__property_rank
+      - rank__other_debtors_or_guarantors_rank
+      - rank__other_installment_plans_rank
+      - binary__is_unknown_or_no_savings
+      - binary__housing_own
+      - binary__age_gt_50
+      - "categorical__status_of_existing_checking_account_... < 0 DM"
+      - categorical__status_of_existing_checking_account_0 <= ... < 200 DM
+      - categorical__credit_history_critical account/ other credits existing (not at this bank)
+      - categorical__credit_history_delay in paying off in the past
+      - categorical__purpose_car (new)
+      - categorical__purpose_domestic appliances
+      - categorical__purpose_education
+      - categorical__purpose_furniture/equipment
+      - categorical__purpose_others
+      - categorical__purpose_radio/television
+      - categorical__purpose_retraining
+      - categorical__telephone_none
+      - categorical__telephone_yes
+      - categorical__foreign_worker_no
+      - categorical__foreign_worker_yes
+
+  - name: logistic_regression_02_balanced_reduced
+    params:
+      C: 1.0
+      max_iter: 1000
+      random_state: 42
+      class_weight: balanced
+    features:
+      - 'numeric__duration_in_month' 
+      - 'numeric__credit_amount'
+      - 'numeric__log_credit_amount' 
+      - 'numeric__age_in_years'
+      - 'ordinal__installment_rate_in_percentage_of_disposable_income'
+      - 'ordinal__number_of_existing_credits_at_this_bank'
+      - 'rank__savings_account_rank' 
+      - 'rank__personal_status_and_sex_group_rank'
+      - 'rank__property_rank' 
+      - 'rank__other_debtors_or_guarantors_rank'
+      - 'rank__other_installment_plans_rank' 
+      - 'binary__is_unknown_or_no_savings'
+      - 'binary__housing_own' 
+      - 'binary__age_gt_50'
+      - 'categorical__status_of_existing_checking_account_... < 0 DM'
+      - 'categorical__status_of_existing_checking_account_0 <= ... < 200 DM'
+      - 'categorical__credit_history_critical account/ other credits existing (not at this bank)'
+      - 'categorical__credit_history_delay in paying off in the past'
+      - 'categorical__purpose_car (new)' 
+      - 'categorical__purpose_education'
+      - 'categorical__purpose_furniture/equipment' 
+      - 'categorical__purpose_others'
+      - 'categorical__purpose_radio/television' 
+      - 'categorical__telephone_none'
+      - 'categorical__foreign_worker_yes'

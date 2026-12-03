@@ -1,0 +1,71 @@
+experiment:
+  name: credit-risk
+
+  cv:
+    n_splits: 5
+    shuffle: true
+    random_state: 42
+
+  scoring:
+    beta: 0.5
+
+  thresholds:
+    values:
+      - 0.10
+      - 0.15
+      - 0.20
+      - 0.25
+      - 0.30
+      - 0.35
+      - 0.40
+      - 0.45
+      - 0.50
+      - 0.55
+      - 0.60
+      - 0.65
+      - 0.70
+      - 0.75
+      - 0.80
+      - 0.85
+      - 0.90
+      - 0.95
+
+models:
+  - name: logistic_regression_01_balanced
+    params:
+      C: 1.0
+      max_iter: 1000
+      random_state: 42
+      class_weight: balanced
+
+  - name: logistic_regression_02_balanced_selected
+    params:
+      C: 1.0
+      max_iter: 1000
+      random_state: 42
+      class_weight: balanced
+      selected_inputs:
+        - duration_in_month
+        - credit_amount
+        - log_credit_amount
+        - age_in_years
+        - installment_rate_in_percentage_of_disposable_income
+        - present_residence_since
+        - number_of_existing_credits_at_this_bank
+        - number_of_people_being_liable_to_provide_maintenance_for
+        - savings_account_rank
+        - present_employment_since_rank
+        - personal_status_and_sex_group_rank
+        - property_rank
+        - job_rank
+        - other_debtors_or_guarantors_rank
+        - other_installment_plans_rank
+        - is_unknown_or_no_savings
+        - is_unemployed
+        - housing_own
+        - age_gt_50
+        - status_of_existing_checking_account
+        - credit_history
+        - purpose
+        - telephone
+        - foreign_worker
