@@ -1,0 +1,24 @@
+experiment:
+  name: weird_logistic_regression_final_v02
+
+dataset:
+  manifest: configs/datasets/processed_v02.yaml
+
+model:
+  class: WeirdLogisticRegressionModel
+
+  inputs:
+    - age_in_years
+    - present_employment_since
+
+  params:
+    C: 1.0
+    class_weight: balanced
+    max_iter: 1000
+    random_state: 42
+
+submission:
+  id_columns:
+    - id
+
+threshold: 0.60

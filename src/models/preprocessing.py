@@ -1,16 +1,20 @@
+"""Utilities for building model preprocessing pipelines."""
+
+from collections.abc import Mapping
+
+from sklearn.base import BaseEstimator, clone
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import (
-    StandardScaler,
     MinMaxScaler,
     OneHotEncoder,
+    StandardScaler,
 )
-from sklearn.base import clone
 
 
 def build_one_hot_encoder():
-    """Create a OneHotEncoder compatible with different sklearn versions."""
+    """Create an encoder compatible with different sklearn versions."""
 
     try:
         return OneHotEncoder(
@@ -30,22 +34,21 @@ def build_logistic_preprocessing(
     categorical_strategy="most_frequent",
     binary_strategy="most_frequent",
 ):
+    """Build the default preprocessing configuration for logistic regression."""
+
     return {
         "numeric": Pipeline([
             ("imputer", SimpleImputer(strategy=numeric_strategy)),
             ("scaler", StandardScaler()),
         ]),
-
         "ordinal": Pipeline([
             ("imputer", SimpleImputer(strategy=ordinal_strategy)),
             ("scaler", MinMaxScaler()),
         ]),
-
         "categorical": Pipeline([
             ("imputer", SimpleImputer(strategy=categorical_strategy)),
             ("encoder", build_one_hot_encoder()),
         ]),
-
         "binary": Pipeline([
             ("imputer", SimpleImputer(strategy=binary_strategy)),
         ]),
@@ -58,21 +61,19 @@ def build_tree_preprocessing(
     categorical_strategy="most_frequent",
     binary_strategy="most_frequent",
 ):
+    """Build the default preprocessing configuration for tree models."""
 
     return {
         "numeric": Pipeline([
             ("imputer", SimpleImputer(strategy=numeric_strategy)),
         ]),
-
         "ordinal": Pipeline([
             ("imputer", SimpleImputer(strategy=ordinal_strategy)),
         ]),
-
         "categorical": Pipeline([
             ("imputer", SimpleImputer(strategy=categorical_strategy)),
             ("encoder", build_one_hot_encoder()),
         ]),
-
         "binary": Pipeline([
             ("imputer", SimpleImputer(strategy=binary_strategy)),
         ]),
@@ -80,21 +81,17 @@ def build_tree_preprocessing(
 
 
 def build_preprocessor(inputs, feature_registry, preprocessing):
+    """Build a ColumnTransformer from feature-type transformers."""
+
+    if not isinstance(preprocessing, Mapping):
+        raise TypeError("preprocessing debe ser un mapping.")
 
     if not inputs:
-        raise ValueError(
-            "Debe proporcionarse al menos una variable en inputs."
-        )
-
-    if len(set(inputs)) != len(inputs):
-        raise ValueError(
-            "La lista inputs contiene variables duplicadas."
-        )
+        raise ValueError("Debe proporcionarse al menos una variable en inputs.")
 
     columns_by_type = {}
 
     for feature in inputs:
-
         if feature not in feature_registry:
             raise ValueError(
                 f"Feature '{feature}' no está registrado en FEATURE_REGISTRY."
@@ -108,12 +105,26 @@ def build_preprocessor(inputs, feature_registry, preprocessing):
     transformers = []
 
     for feature_type, columns in columns_by_type.items():
+        transformer = preprocessing[feature_type]
+
+        if not (
+            isinstance(transformer, BaseEstimator)
+            and hasattr(transformer, "fit")
+            and hasattr(transformer, "transform")
+        ):
+            raise TypeError(
+                f"El preprocessing para '{feature_type}' debe ser "
+                "un transformador compatible con scikit-learn."
+            )
 
         transformers.append((
             feature_type,
-            clone(preprocessing[feature_type]),
+            clone(transformer),
             columns,
         ))
+
+    if not transformers:
+        return "passthrough"
 
     return ColumnTransformer(
         transformers=transformers,

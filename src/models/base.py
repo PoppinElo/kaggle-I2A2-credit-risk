@@ -1,9 +1,11 @@
+"""Base class for classification models."""
+
 from collections.abc import Mapping
 
 import numpy as np
 import pandas as pd
 
-from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.pipeline import Pipeline
 
 from src.features.registry import FEATURE_REGISTRY
@@ -13,25 +15,31 @@ from src.models.preprocessing import build_preprocessor
 class BaseModel(ClassifierMixin, BaseEstimator):
 
     CORE_BUILDER = None
+    FIXED_PREPROCESSING = False
 
     def __init__(self, inputs=None, params=None, preprocessing=None):
         self.inputs = inputs
         self.params = params
         self.preprocessing = preprocessing
 
+    def _validate_transformer(self, transformer, name):
+        """Validate a sklearn-compatible transformer."""
+
+        if not (
+            isinstance(transformer, BaseEstimator)
+            and hasattr(transformer, "fit")
+            and hasattr(transformer, "transform")
+        ):
+            raise TypeError(
+                f"'{name}' debe ser un transformador compatible "
+                "con scikit-learn."
+            )
+
     def _validate_configuration(self):
 
         if self.CORE_BUILDER is None:
             raise NotImplementedError(
                 "La clase debe definir CORE_BUILDER."
-            )
-
-        if (
-            self.preprocessing is not None
-            and not isinstance(self.preprocessing, Mapping)
-        ):
-            raise TypeError(
-                "preprocessing debe ser un diccionario o None."
             )
 
         if not isinstance(self.inputs, (list, tuple)) or not self.inputs:
@@ -54,6 +62,28 @@ class BaseModel(ClassifierMixin, BaseEstimator):
                 "params debe ser un diccionario o None."
             )
 
+        preprocessing = self.preprocessing
+
+        if preprocessing is None:
+            preprocessing = self._get_default_preprocessing()
+
+        if preprocessing is None:
+            return
+
+        if isinstance(preprocessing, Mapping):
+
+            for feature_type, transformer in preprocessing.items():
+                self._validate_transformer(
+                    transformer,
+                    f"preprocessing['{feature_type}']",
+                )
+
+        else:
+            self._validate_transformer(
+                preprocessing,
+                "preprocessing",
+            )
+
     def _select_inputs(self, X):
 
         if not isinstance(X, pd.DataFrame):
@@ -74,16 +104,34 @@ class BaseModel(ClassifierMixin, BaseEstimator):
 
         return X.loc[:, self.inputs]
 
+    def _get_default_preprocessing(self):
+        return None
+
     def _build_pipeline(self):
 
-        if self.preprocessing:
+        preprocessing = self.preprocessing
+
+        if preprocessing is None:
+            preprocessing = self._get_default_preprocessing()
+
+        if (
+            preprocessing is None
+            or (
+                isinstance(preprocessing, Mapping)
+                and not preprocessing
+            )
+        ):
+            preprocessor = "passthrough"
+
+        elif isinstance(preprocessing, Mapping):
             preprocessor = build_preprocessor(
                 inputs=self.inputs,
                 feature_registry=FEATURE_REGISTRY,
-                preprocessing=self.preprocessing,
+                preprocessing=preprocessing,
             )
+
         else:
-            preprocessor = "passthrough"
+            preprocessor = clone(preprocessing)
 
         classifier = self.CORE_BUILDER(self.params)
 

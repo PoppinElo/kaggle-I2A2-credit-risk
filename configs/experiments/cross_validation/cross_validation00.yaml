@@ -1,0 +1,31 @@
+experiment:
+  name: logistic_regression_cv
+
+dataset:
+  manifest: configs/datasets/processed_v02.yaml
+
+model:
+  class: LogisticRegressionModel
+
+  inputs:
+    - age_in_years
+    - credit_amount
+    - job_rank
+
+  params:
+    C: 1.0
+    class_weight: balanced
+    max_iter: 1000
+    random_state: 42
+
+  preprocessing: null
+
+cross_validation:
+  n_splits: 5
+  shuffle: true
+  random_state: 42
+
+threshold: 0.60
+beta: 2.0
+
+output_dir: outputs/cross_validation/logistic_regression_cv

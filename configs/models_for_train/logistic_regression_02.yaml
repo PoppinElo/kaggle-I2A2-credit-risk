@@ -1,0 +1,35 @@
+experiment:
+  name: logistic_regression_02
+
+dataset:
+  manifest: configs/datasets/processed_v02.yaml
+
+  test:
+    schema: processed
+    table: credit_applications_test_v02
+
+model:
+  class: LogisticRegressionModel
+
+  inputs:
+    - age
+    - income
+    - employment_length
+
+  params:
+    C: 1.0
+    class_weight: balanced
+    max_iter: 1000
+    random_state: 42
+
+  preprocessing:
+    numeric:
+      strategy: standard
+
+threshold: 0.60
+
+submission:
+  id_columns:
+    - id
+
+output_dir: outputs/submissions
