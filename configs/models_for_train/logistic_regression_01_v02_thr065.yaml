@@ -1,0 +1,54 @@
+experiment:
+  name: logistic_regression_01_v02_thr065
+  tracking_uri: null
+
+dataset:
+  manifest: configs/datasets/processed_v02.yaml
+
+model:
+  name: LogisticRegression16FeaturesV02Thr065
+  class: LogisticRegressionModel
+
+  params:
+    C: 1.0
+    max_iter: 20000
+    solver: lbfgs
+    class_weight: balanced
+    random_state: 42
+
+  inputs:
+    # Numeric and count features
+    - duration_in_month
+    - number_of_existing_credits_at_this_bank
+
+    # Ordinal features
+    - age_group_rank
+    - credit_amount_group_rank
+    - credit_history_group_rank
+    - installment_rate_group_rank
+    - savings_account_rank
+    - personal_status_and_sex_group_rank
+    - property_rank
+    - other_debtors_or_guarantors_rank
+    - status_of_existing_checking_account_rank
+
+    # Binary features
+    - is_unknown_or_no_savings
+    - is_unemployed
+    - foreign_worker_is_yes
+    - purpose_car_new
+    - purpose_education
+
+  preprocessing:
+    numerical:
+      scaling: standard
+      imputation: median
+    ordinal:
+      imputation: most_frequent
+      scaling: standard
+
+threshold: 0.65
+
+submission:
+  id_columns:
+    - id

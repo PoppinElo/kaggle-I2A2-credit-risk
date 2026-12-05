@@ -1,0 +1,86 @@
+experiment:
+  name: logistic_regression_all_features_v02
+  description: >
+    Backward feature ablation for logistic regression using all numerical,
+    ordinal and binary features available in processed_v02.
+    Original categorical string features are excluded.
+
+  cross_validation:
+    method: stratified_shuffle_split
+    params:
+      n_splits: 10
+      test_size: 0.3
+      random_state: 42
+
+dataset:
+  manifest: configs/datasets/processed_v02.yaml
+
+model:
+  name: logistic_regression_all_features_v02
+  class: LogisticRegressionModel
+
+  inputs:
+    # Original numerical features
+    - duration_in_month
+    - credit_amount
+    - age_in_years
+    - number_of_existing_credits_at_this_bank
+    - number_of_people_being_liable_to_provide_maintenance_for
+    - log_credit_amount
+
+    # Original ordinal features
+    - installment_rate_in_percentage_of_disposable_income
+    - present_residence_since
+
+    # Feature engineering V01 - ordinal
+    - age_group_rank
+    - credit_amount_group_rank
+    - credit_history_group_rank
+    - installment_rate_group_rank
+
+    # Feature engineering V02 - ordinal
+    - savings_account_rank
+    - present_employment_since_rank
+    - personal_status_and_sex_group_rank
+    - property_rank
+    - job_rank
+    - other_debtors_or_guarantors_rank
+    - other_installment_plans_rank
+    - status_of_existing_checking_account_rank
+
+    # Feature engineering - binary
+    - age_gt_50
+    - is_unknown_or_no_savings
+    - is_unemployed
+    - housing_own
+    - telephone_is_yes
+    - foreign_worker_is_yes
+    - purpose_business
+    - purpose_car_new
+    - purpose_car_used
+    - purpose_domestic_appliances
+    - purpose_education
+    - purpose_furniture_equipment
+    - purpose_others
+    - purpose_radio_television
+    - purpose_repairs
+    - purpose_retraining
+
+  preprocessing:
+    numerical:
+      scaling: standard
+      imputation: median
+    ordinal:
+      imputation: most_frequent
+      scaling: standard
+
+  params:
+    C: 1.0
+    max_iter: 20000
+    solver: lbfgs
+    class_weight: balanced
+    random_state: 42
+
+ablation:
+  min_improvement: 0.0
+  beta: 0.5

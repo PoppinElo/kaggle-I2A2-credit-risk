@@ -913,7 +913,7 @@ def run_model_experiment(
         np.round(np.arange(0, 1.001, 0.05), 2).tolist(),
     )
 
-    beta = ablation_config.get("beta", 1.0)
+    beta = ablation_config.get("beta", 0.5) # La competencia de Kaggle usa score fbeta con 0.5
 
     if (
         not isinstance(thresholds, list)

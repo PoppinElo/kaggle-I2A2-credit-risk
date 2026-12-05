@@ -1,0 +1,99 @@
+experiment:
+  name: logistic_regression_comparison_01
+  description: >
+    Comparison of logistic regression models using 16 and 21 selected
+    features from processed_v02. Both models use identical
+    stratified shuffle split partitions.
+
+cross_validation:
+  method: stratified_shuffle_split
+  params:
+    n_splits: 10
+    test_size: 0.3
+    random_state: 42
+
+dataset:
+  manifest: configs/datasets/processed_v02.yaml
+
+beta: 0.5
+
+models:
+
+  - name: logistic_regression_01_v02
+    class: LogisticRegressionModel
+    threshold: 0.65
+
+    inputs:
+      - duration_in_month
+      - number_of_existing_credits_at_this_bank
+      - age_group_rank
+      - credit_amount_group_rank
+      - credit_history_group_rank
+      - installment_rate_group_rank
+      - savings_account_rank
+      - personal_status_and_sex_group_rank
+      - property_rank
+      - other_debtors_or_guarantors_rank
+      - status_of_existing_checking_account_rank
+      - is_unknown_or_no_savings
+      - is_unemployed
+      - foreign_worker_is_yes
+      - purpose_car_new
+      - purpose_education
+
+    preprocessing:
+      numerical:
+        scaling: standard
+        imputation: median
+      ordinal:
+        imputation: most_frequent
+        scaling: standard
+
+    params:
+      C: 1.0
+      max_iter: 20000
+      solver: lbfgs
+      class_weight: balanced
+      random_state: 42
+
+  - name: logistic_regression_02_v02
+    class: LogisticRegressionModel
+    threshold: 0.70
+
+    inputs:
+      - duration_in_month
+      - number_of_existing_credits_at_this_bank
+      - age_group_rank
+      - credit_amount_group_rank
+      - credit_history_group_rank
+      - installment_rate_group_rank
+      - savings_account_rank
+      - personal_status_and_sex_group_rank
+      - property_rank
+      - job_rank
+      - other_debtors_or_guarantors_rank
+      - status_of_existing_checking_account_rank
+      - age_gt_50
+      - is_unknown_or_no_savings
+      - is_unemployed
+      - housing_own
+      - telephone_is_yes
+      - foreign_worker_is_yes
+      - purpose_car_new
+      - purpose_education
+      - purpose_others
+
+    preprocessing:
+      numerical:
+        scaling: standard
+        imputation: median
+      ordinal:
+        imputation: most_frequent
+        scaling: standard
+
+    params:
+      C: 1.0
+      max_iter: 20000
+      solver: lbfgs
+      class_weight: balanced
+      random_state: 42
