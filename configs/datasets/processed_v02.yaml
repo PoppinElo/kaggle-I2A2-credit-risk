@@ -9,7 +9,7 @@ dataset:
   - id
   feature_engineering:
     version: v02
-    status: deterministic_features_added
+    status: deterministic_features_added_and_updated
     parent_dataset: processed.v01
     steps:
     - name: savings_account_rank
@@ -85,23 +85,67 @@ dataset:
         '... < 0 DM': 3
       caveat: This ordering uses target-rate information observed before cross-validation.
         It is not recalculated within CV folds and may make CV estimates optimistic.
+    - name: credit_history_group
+      rule: Update the V01 groups using descriptive group names.
+      mapping:
+        critical account/ other credits existing (not at this bank): critical_or_other_credits
+        existing credits paid back duly till now: credits_paid_duly_or_past_delay
+        delay in paying off in the past: credits_paid_duly_or_past_delay
+        all credits at this bank paid back duly: all_credits_paid_duly_or_no_credits
+        no credits taken/ all credits paid back duly: all_credits_paid_duly_or_no_credits
+      rank_feature: credit_history_group_rank
+      rank_mapping:
+        critical_or_other_credits: 1
+        credits_paid_duly_or_past_delay: 2
+        all_credits_paid_duly_or_no_credits: 3
+      caveat: The grouping was motivated by target rates observed on the full training
+        dataset. It is not recalculated inside CV folds; CV estimates may therefore
+        be somewhat optimistic.
+    - name: purpose_one_hot
+      rule: Create one binary feature for every purpose category; retain the original
+        purpose column.
+      mapping:
+        business: purpose_business
+        car (new): purpose_car_new
+        car (used): purpose_car_used
+        domestic appliances: purpose_domestic_appliances
+        education: purpose_education
+        furniture/equipment: purpose_furniture_equipment
+        others: purpose_others
+        radio/television: purpose_radio_television
+        repairs: purpose_repairs
+        retraining: purpose_retraining
+    - name: telephone_is_yes
+      rule: yes = 1; none = 0.
+      mapping:
+        'yes': 1
+        none: 0
+    - name: foreign_worker_is_yes
+      rule: yes = 1; no = 0.
+      mapping:
+        'yes': 1
+        'no': 0
     created_features:
-    - savings_account_rank
-    - is_unknown_or_no_savings
-    - present_employment_since_rank
-    - is_unemployed
-    - personal_status_and_sex_group
-    - personal_status_and_sex_group_rank
-    - property_rank
-    - housing_own
-    - job_rank
-    - other_debtors_or_guarantors_rank
-    - other_installment_plans_rank
-    - status_of_existing_checking_account_rank
-    modified_features: []
+    - telephone_is_yes
+    - foreign_worker_is_yes
+    - purpose_business
+    - purpose_car_new
+    - purpose_car_used
+    - purpose_domestic_appliances
+    - purpose_education
+    - purpose_furniture_equipment
+    - purpose_others
+    - purpose_radio_television
+    - purpose_repairs
+    - purpose_retraining
+    modified_features:
+    - credit_history_group
+    - credit_history_group_rank
     removed_features: []
-    notes: All source columns and v01 features are preserved. Ordinal ranks are stored
-      as numeric values. Special categories for savings and employment have null ranks
-      and separate indicators. Purpose remains nominal for model-level encoding. Model-level
-      scaling, encoding, and feature selection remain in model definitions. No scaling
-      is performed here.
+    notes: All source columns and previously engineered V01/V02 features are preserved.
+      The two credit-history features keep their names but use the updated group labels
+      and rank scale. Purpose remains available in its original categorical form in
+      addition to its ten binary indicators. Train and test use the same explicit
+      purpose-category mapping. Ordinal ranks are stored as numeric values. Model-level
+      scaling and feature selection remain in model definitions. No scaling is performed
+      here.

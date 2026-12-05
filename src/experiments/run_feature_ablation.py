@@ -1,507 +1,1152 @@
-"""Backward sequential ablation over transformed model features.
-
-Modes:
-- individual: remove one transformed feature per candidate;
-- group: remove together all transformed features generated from one input.
-
-The selector is fitted inside each CV fold, after that fold's preprocessor.
-"""
+"""Run backward feature ablation experiments."""
 
 import argparse
+import copy
 import json
-import re
-from datetime import datetime
 from pathlib import Path
 
+import joblib
 import matplotlib.pyplot as plt
 import mlflow
 import numpy as np
 import pandas as pd
-import yaml
-from sklearn.metrics import average_precision_score, fbeta_score
-from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import (
+    average_precision_score,
+    fbeta_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 
-from src.etl import load_data_from_postgres
-from src.models.definitions.logistic_regression_02 import LogisticRegressionModel02
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-POSITIVE_CLASS = 1
-MODEL_DEFINITIONS = {
-    "logistic_regression_02": LogisticRegressionModel02,
-    "logistic_regression_02_balanced": LogisticRegressionModel02,
-    "logistic_regression_02_balanced_selected": LogisticRegressionModel02,
-}
-
-
-def sanitize_metric_name(name: str) -> str:
-    """Convert a string into a valid MLflow metric name."""
-    name = str(name).strip()
-
-    # Replace invalid characters with underscores.
-    name = re.sub(r"[^a-zA-Z0-9_\-./ :]", "_", name)
-
-    # Collapse consecutive underscores.
-    name = re.sub(r"_+", "_", name)
-
-    return name.strip("_")
-
-
-def read_yaml(path: Path) -> dict:
-    if not path.exists():
-        raise FileNotFoundError(f"File not found: {path}")
-    with path.open("r", encoding="utf-8") as file:
-        return yaml.safe_load(file) or {}
+from src.experiments.common import (
+    configure_mlflow,
+    create_model,
+    get_model_configs,
+    get_positive_probabilities,
+    load_dataset_manifest,
+    load_training_data,
+    read_yaml,
+    resolve_output_dir,
+    save_json,
+    validate_binary_target,
+)
+from src.experiments.splitting import build_cross_validation_splits
+from src.tracking import (
+    build_dataset_metadata,
+    build_model_metadata,
+    log_dataset_metadata,
+    log_model_metadata,
+)
 
 
-def load_manifest(path: Path) -> dict:
-    manifest = read_yaml(path)
-    info = manifest.get("dataset", {})
-    missing = [key for key in ("schema", "version", "target") if not info.get(key)]
-    if missing:
-        raise ValueError(f"Dataset manifest is missing keys: {missing}")
-    return manifest
-
-
-def validate_thresholds(thresholds: list[float]) -> None:
-    if not thresholds:
-        raise ValueError("At least one threshold is required.")
-    if any(not 0 <= float(value) <= 1 for value in thresholds):
-        raise ValueError("Thresholds must be between 0 and 1.")
-    if len(thresholds) != len(set(thresholds)):
-        raise ValueError("Thresholds must be unique.")
-    if thresholds != sorted(thresholds):
-        raise ValueError("Thresholds must be sorted.")
-
-
-def build_model(
-    params: dict,
-    features: list[str] | None = None,
-    selected_inputs: list[str] | None = None,
-):
-    return LogisticRegressionModel02(
-        params=params, features=features, selected_inputs=selected_inputs
-    ).build()
-
-
-def discover_common_feature_schema(
-    X: pd.DataFrame,
-    splits: list[tuple[np.ndarray, np.ndarray]],
-    params: dict,
-) -> tuple[list[str], dict[str, str], list[dict]]:
-    """Fit preprocessing per fold and obtain a stable common feature universe."""
-    fold_schemas = []
-    for fold_number, (train_idx, _) in enumerate(splits, start=1):
-        preprocessor = LogisticRegressionModel02(params=params).build_preprocessor()
-        preprocessor.fit(X.iloc[train_idx])
-        names = preprocessor.get_feature_names_out().tolist()
-        mapping = LogisticRegressionModel02.get_feature_input_mapping(preprocessor)
-        fold_schemas.append({"fold": fold_number, "names": names, "mapping": mapping})
-
-    common = set(fold_schemas[0]["names"])
-    for schema in fold_schemas[1:]:
-        common.intersection_update(schema["names"])
-    ordered_common = [name for name in fold_schemas[0]["names"] if name in common]
-    mapping = {
-        feature: fold_schemas[0]["mapping"][feature]
-        for feature in ordered_common
-    }
-    if not ordered_common:
-        raise ValueError("No transformed features are shared by all CV folds.")
-    return ordered_common, mapping, [
-        {"fold": row["fold"], "n_transformed_features": len(row["names"]),
-         "transformed_features": row["names"]}
-        for row in fold_schemas
-    ]
-
-
-def get_positive_class_probabilities(model, X: pd.DataFrame) -> np.ndarray:
-    probabilities = model.predict_proba(X)
-    indices = np.flatnonzero(model.classes_ == POSITIVE_CLASS)
-    if len(indices) != 1:
-        raise ValueError(f"Positive class {POSITIVE_CLASS} not found in {model.classes_}.")
-    return probabilities[:, indices[0]]
+# ---------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------
 
 
 def evaluate_feature_set(
-    X: pd.DataFrame,
-    y: pd.Series,
-    selected_features: list[str],
-    params: dict,
-    splits: list[tuple[np.ndarray, np.ndarray]],
-    iteration: int,
-    candidate_removed: str | None,
-    thresholds: list[float],
-    beta: float,
-    mode: str,
-) -> tuple[dict, list[dict], list[dict]]:
-    fold_records, threshold_records = [], []
-    for fold_number, (train_idx, valid_idx) in enumerate(splits, start=1):
-        model = build_model(params=params, features=selected_features)
-        model.fit(X.iloc[train_idx], y.iloc[train_idx])
-        probabilities = get_positive_class_probabilities(model, X.iloc[valid_idx])
-        y_valid = y.iloc[valid_idx]
-        ap = average_precision_score(y_valid, probabilities)
-        fold_records.append({
-            "iteration": iteration, "candidate_removed": candidate_removed or "",
-            "fold": fold_number, "average_precision": float(ap),
-            "n_features": len(selected_features), "features": json.dumps(selected_features, ensure_ascii=False),
-            "ablation_mode": mode,
-        })
-        for threshold in thresholds:
-            score = fbeta_score(
-                y_valid, (probabilities >= threshold).astype(int),
-                beta=beta, zero_division=0,
-            )
-            threshold_records.append({
-                "iteration": iteration, "candidate_removed": candidate_removed or "",
-                "fold": fold_number, "threshold": float(threshold),
-                "fbeta": float(score), "beta": beta,
-                "n_features": len(selected_features),
-                "features": json.dumps(selected_features, ensure_ascii=False),
-                "ablation_mode": mode,
-            })
+    dataframe,
+    target,
+    model_config,
+    inputs,
+    splits,
+    return_models=False,
+):
+    """Evaluate one feature set using predefined splits."""
+    X = dataframe[inputs]
+    y = dataframe[target]
 
-    values = np.array([row["average_precision"] for row in fold_records])
-    summary = {
-        "iteration": iteration, "candidate_removed": candidate_removed or "",
-        "n_features": len(selected_features), "ap_mean": float(values.mean()),
-        "ap_std": float(values.std(ddof=1)) if len(values) > 1 else 0.0,
-        "features": json.dumps(selected_features, ensure_ascii=False),
-        "ablation_mode": mode,
+    split_metrics = []
+    split_models = []
+
+    for split_number, (train_indices, validation_indices) in enumerate(
+        splits,
+        start=1,
+    ):
+        X_train = X.iloc[train_indices]
+        X_validation = X.iloc[validation_indices]
+
+        y_train = y.iloc[train_indices]
+        y_validation = y.iloc[validation_indices]
+
+        current_config = copy.deepcopy(model_config)
+        current_config["inputs"] = list(inputs)
+
+        model = create_model(current_config)
+        model.fit(X_train, y_train)
+
+        probabilities = get_positive_probabilities(
+            model,
+            X_validation,
+        )
+
+        average_precision = average_precision_score(
+            y_validation,
+            probabilities,
+        )
+
+        roc_auc = roc_auc_score(
+            y_validation,
+            probabilities,
+        )
+
+        split_metrics.append(
+            {
+                "split": split_number,
+                "average_precision": float(average_precision),
+                "roc_auc": float(roc_auc),
+                "probabilities": probabilities,
+                "validation_target": y_validation.to_numpy(),
+                "train_samples": len(train_indices),
+                "validation_samples": len(validation_indices),
+            }
+        )
+
+        if return_models:
+            split_models.append((split_number, model))
+
+    average_precision_scores = [
+        row["average_precision"] for row in split_metrics
+    ]
+
+    roc_auc_scores = [
+        row["roc_auc"] for row in split_metrics
+    ]
+
+    result = {
+        "split_metrics": split_metrics,
+        "average_precision_mean": float(
+            np.mean(average_precision_scores)
+        ),
+        "average_precision_std": float(
+            np.std(average_precision_scores, ddof=1)
+        ),
+        "roc_auc_mean": float(np.mean(roc_auc_scores)),
+        "roc_auc_std": float(
+            np.std(roc_auc_scores, ddof=1)
+        ),
     }
-    return summary, fold_records, threshold_records
+
+    if return_models:
+        result["models"] = split_models
+
+    return result
 
 
-def plot_ablation_path(path_summary: pd.DataFrame, beta: float, output_path: Path) -> None:
-    fig, ax = plt.subplots(figsize=(10, 6))
-    for label, group in path_summary.groupby("path_label", sort=False):
-        group = group.sort_values("threshold")
-        mean, std = group["fbeta_mean"], group["fbeta_std"].fillna(0)
-        ax.plot(group["threshold"], mean, marker="o", linewidth=2, label=label)
-        ax.fill_between(group["threshold"], (mean - std).clip(0, 1), (mean + std).clip(0, 1), alpha=0.12)
-    ax.axvline(0.5, linestyle="--", linewidth=1, label="Threshold = 0.50")
-    ax.set(title=f"F{beta:g} vs Threshold — Accepted Ablation Path", xlabel="Classification threshold", ylabel=f"F{beta:g}")
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
+# ---------------------------------------------------------------------
+# Model artifacts
+# ---------------------------------------------------------------------
+
+
+def save_selected_models(
+    models,
+    model_config,
+    dataset_feature_columns,
+    output_dir,
+):
+    """Save the models belonging to the selected ablation path."""
+    output_dir = Path(output_dir)
+
+    for split_number, model in models:
+        split_dir = output_dir / f"split_{split_number}"
+        split_dir.mkdir(parents=True, exist_ok=True)
+
+        model_config_for_split = copy.deepcopy(model_config)
+
+        joblib.dump(
+            model,
+            split_dir / "model.joblib",
+        )
+
+        save_json(
+            model_config_for_split,
+            split_dir / "model_config.json",
+        )
+
+        model_metadata = build_model_metadata(
+            model_name=model_config["class"],
+            model=model,
+            dataset_feature_columns=dataset_feature_columns,
+        )
+
+        save_json(
+            model_metadata,
+            split_dir / "model_metadata.json",
+        )
+
+
+# ---------------------------------------------------------------------
+# Ablation algorithm
+# ---------------------------------------------------------------------
+
+
+def build_candidate_rows(
+    iteration,
+    removed_input,
+    inputs,
+    evaluation,
+    selected=False,
+):
+    """Build one CSV row per split for a feature-set evaluation."""
+    rows = []
+
+    for split_metrics in evaluation["split_metrics"]:
+        rows.append(
+            {
+                "iteration": iteration,
+                "removed_input": removed_input,
+                "remaining_inputs": json.dumps(inputs),
+                "n_inputs": len(inputs),
+                "split": split_metrics["split"],
+                "average_precision": split_metrics["average_precision"],
+                "roc_auc": split_metrics["roc_auc"],
+                "average_precision_mean": evaluation[
+                    "average_precision_mean"
+                ],
+                "average_precision_std": evaluation[
+                    "average_precision_std"
+                ],
+                "roc_auc_mean": evaluation["roc_auc_mean"],
+                "roc_auc_std": evaluation["roc_auc_std"],
+                "selected": selected,
+            }
+        )
+
+    return rows
+
+
+def build_threshold_metric_rows(
+    model_name,
+    iteration,
+    removed_input,
+    inputs,
+    evaluation,
+    thresholds,
+    beta=1.0,
+):
+    """Build threshold metric rows for one selected feature set."""
+    rows = []
+
+    for split_metrics in evaluation["split_metrics"]:
+        probabilities = split_metrics["probabilities"]
+        y_validation = split_metrics["validation_target"]
+
+        for threshold in thresholds:
+            predictions = (probabilities >= threshold).astype(int)
+
+            rows.append(
+                {
+                    "model_name": model_name,
+                    "iteration": iteration,
+                    "removed_input": removed_input,
+                    "features": json.dumps(inputs),
+                    "n_features": len(inputs),
+                    "split": split_metrics["split"],
+                    "threshold": float(threshold),
+                    "precision": float(
+                        precision_score(
+                            y_validation,
+                            predictions,
+                            zero_division=0,
+                        )
+                    ),
+                    "recall": float(
+                        recall_score(
+                            y_validation,
+                            predictions,
+                            zero_division=0,
+                        )
+                    ),
+                    "fbeta_score": float(
+                        fbeta_score(
+                            y_validation,
+                            predictions,
+                            beta=beta,
+                            zero_division=0,
+                        )
+                    ),
+                    "average_precision": split_metrics[
+                        "average_precision"
+                    ],
+                    "roc_auc": split_metrics["roc_auc"],
+                }
+            )
+
+    return rows
+
+
+def build_history_row(
+    iteration,
+    removed_input,
+    inputs,
+    evaluation,
+    improvement=0.0,
+):
+    """Build one row for the baseline or selected ablation path."""
+    return {
+        "iteration": iteration,
+        "removed_input": removed_input,
+        "remaining_inputs": list(inputs),
+        "n_inputs": len(inputs),
+        "average_precision_mean": evaluation[
+            "average_precision_mean"
+        ],
+        "average_precision_std": evaluation[
+            "average_precision_std"
+        ],
+        "roc_auc_mean": evaluation["roc_auc_mean"],
+        "roc_auc_std": evaluation["roc_auc_std"],
+        "improvement": float(improvement),
+    }
+
+
+def backward_ablation(
+    dataframe,
+    target,
+    model_config,
+    splits,
+    baseline_evaluation,
+    min_improvement,
+    dataset_feature_columns,
+    output_dir,
+    model_name,
+    thresholds,
+    beta=1.0,
+):
+    """Run backward feature ablation.
+
+    The selection criterion is mean average precision.
+
+    For each iteration, only the current best candidate's split models
+    are retained in memory. Models from other candidates are discarded.
+    """
+    selected_inputs = list(model_config["inputs"])
+
+    baseline_evaluation_for_history = {
+        key: value
+        for key, value in baseline_evaluation.items()
+        if key != "models"
+    }
+
+    # -------------------------------------------------------------
+    # Baseline
+    # -------------------------------------------------------------
+
+    print("\n" + "=" * 65)
+    print("BASELINE")
+    print("=" * 65)
+
+    print(f"Number of inputs: {len(selected_inputs)}")
+    print(
+        f"Average Precision: "
+        f"{baseline_evaluation['average_precision_mean']:.5f} "
+        f"± {baseline_evaluation['average_precision_std']:.5f}"
+    )
+    print(
+        f"ROC AUC: "
+        f"{baseline_evaluation['roc_auc_mean']:.5f} "
+        f"± {baseline_evaluation['roc_auc_std']:.5f}"
+    )
+
+    history = [
+        build_history_row(
+            iteration=0,
+            removed_input=None,
+            inputs=selected_inputs,
+            evaluation=baseline_evaluation_for_history,
+        )
+    ]
+
+    candidate_rows = build_candidate_rows(
+        iteration=0,
+        removed_input=None,
+        inputs=selected_inputs,
+        evaluation=baseline_evaluation_for_history,
+        selected=True,
+    )
+
+    threshold_metric_rows = build_threshold_metric_rows(
+        model_name=model_name,
+        iteration=0,
+        removed_input=None,
+        inputs=selected_inputs,
+        evaluation=baseline_evaluation,
+        thresholds=thresholds,
+        beta=beta,
+    )
+
+    previous_average_precision = baseline_evaluation[
+        "average_precision_mean"
+    ]
+
+    # Save all splits belonging to the baseline.
+    save_selected_models(
+        models=baseline_evaluation["models"],
+        model_config={
+            **model_config,
+            "inputs": selected_inputs,
+        },
+        dataset_feature_columns=dataset_feature_columns,
+        output_dir=Path(output_dir) / "baseline",
+    )
+
+    iteration = 0
+
+    # -------------------------------------------------------------
+    # Backward feature selection
+    # -------------------------------------------------------------
+
+    while len(selected_inputs) > 1:
+        iteration += 1
+
+        print("\n" + "=" * 65)
+        print(f"ITERATION {iteration}")
+        print("=" * 65)
+
+        best_candidate = None
+        best_candidate_rows_start = len(candidate_rows)
+
+        # Evaluate every possible feature removal.
+        for input_to_remove in selected_inputs:
+
+            candidate_inputs = [
+                feature
+                for feature in selected_inputs
+                if feature != input_to_remove
+            ]
+
+            print("\n" + "-" * 65)
+            print(f"Trying to remove: {input_to_remove}")
+            print(f"Remaining inputs: {len(candidate_inputs)}")
+
+            evaluation = evaluate_feature_set(
+                dataframe=dataframe,
+                target=target,
+                model_config=model_config,
+                inputs=candidate_inputs,
+                splits=splits,
+                return_models=True,
+            )
+
+            # Print candidate metrics.
+            print(
+                f"Average Precision: "
+                f"{evaluation['average_precision_mean']:.5f} "
+                f"± {evaluation['average_precision_std']:.5f}"
+            )
+
+            print(
+                f"ROC AUC: "
+                f"{evaluation['roc_auc_mean']:.5f} "
+                f"± {evaluation['roc_auc_std']:.5f}"
+            )
+
+            improvement = (
+                evaluation["average_precision_mean"]
+                - previous_average_precision
+            )
+
+            print(
+                f"Average Precision improvement: "
+                f"{improvement:+.5f}"
+            )
+
+            candidate_rows.extend(
+                build_candidate_rows(
+                    iteration=iteration,
+                    removed_input=input_to_remove,
+                    inputs=candidate_inputs,
+                    evaluation=evaluation,
+                )
+            )
+
+            # Keep the candidate with the highest mean AP.
+            if (
+                best_candidate is None
+                or evaluation["average_precision_mean"]
+                > best_candidate["evaluation"]["average_precision_mean"]
+            ):
+                best_candidate = {
+                    "removed_input": input_to_remove,
+                    "inputs": candidate_inputs,
+                    "evaluation": evaluation,
+                }
+
+            # Release models from candidates that are not retained.
+            # If this is the best candidate, its evaluation remains
+            # referenced by best_candidate.
+            del evaluation
+
+        # ---------------------------------------------------------
+        # Decide whether to accept the best candidate
+        # ---------------------------------------------------------
+
+        best_evaluation = best_candidate["evaluation"]
+
+        improvement = (
+            best_evaluation["average_precision_mean"]
+            - previous_average_precision
+        )
+
+        print("\n" + "-" * 65)
+        print("ITERATION SUMMARY")
+        print("-" * 65)
+
+        print(
+            f"Best feature to remove: "
+            f"{best_candidate['removed_input']}"
+        )
+
+        print(
+            f"Best candidate Average Precision: "
+            f"{best_evaluation['average_precision_mean']:.5f} "
+            f"± {best_evaluation['average_precision_std']:.5f}"
+        )
+
+        print(
+            f"Best candidate ROC AUC: "
+            f"{best_evaluation['roc_auc_mean']:.5f} "
+            f"± {best_evaluation['roc_auc_std']:.5f}"
+        )
+
+        print(
+            f"Average Precision improvement: "
+            f"{improvement:+.5f}"
+        )
+
+        # Stop if the best candidate does not improve enough.
+        if improvement <= min_improvement:
+            print("\nREJECTED")
+            print(
+                f"Removing '{best_candidate['removed_input']}' "
+                f"does not meet the minimum improvement "
+                f"({min_improvement:.5f})."
+            )
+            print("Stopping feature ablation.")
+
+            del best_candidate
+            break
+
+        # ---------------------------------------------------------
+        # Accept candidate
+        # ---------------------------------------------------------
+
+        selected_inputs = best_candidate["inputs"]
+
+        print("\nACCEPTED")
+        print(
+            f"Removed feature: {best_candidate['removed_input']}"
+        )
+        print(f"Remaining inputs: {len(selected_inputs)}")
+
+        print(
+            f"Selected Average Precision: "
+            f"{best_evaluation['average_precision_mean']:.5f} "
+            f"± {best_evaluation['average_precision_std']:.5f}"
+        )
+
+        print(
+            f"Selected ROC AUC: "
+            f"{best_evaluation['roc_auc_mean']:.5f} "
+            f"± {best_evaluation['roc_auc_std']:.5f}"
+        )
+
+        # Mark the winning candidate's split rows as selected.
+        for row in candidate_rows[best_candidate_rows_start:]:
+            if row["removed_input"] == best_candidate["removed_input"]:
+                row["selected"] = True
+
+        history.append(
+            build_history_row(
+                iteration=iteration,
+                removed_input=best_candidate["removed_input"],
+                inputs=selected_inputs,
+                evaluation=best_evaluation,
+                improvement=improvement,
+            )
+        )
+
+        # Save only the models belonging to the accepted candidate.
+        iteration_dir = (
+            Path(output_dir)
+            / "iterations"
+            / f"iteration_{iteration:02d}"
+        )
+
+        save_selected_models(
+            models=best_evaluation["models"],
+            model_config={
+                **model_config,
+                "inputs": selected_inputs,
+            },
+            dataset_feature_columns=dataset_feature_columns,
+            output_dir=iteration_dir,
+        )
+
+        threshold_metric_rows.extend(
+            build_threshold_metric_rows(
+                model_name=model_name,
+                iteration=iteration,
+                removed_input=best_candidate["removed_input"],
+                inputs=selected_inputs,
+                evaluation=best_evaluation,
+                thresholds=thresholds,
+                beta=beta,
+            )
+        )
+
+        previous_average_precision = best_evaluation[
+            "average_precision_mean"
+        ]
+
+        # Release selected models before the next iteration.
+        del best_candidate
+
+    return {
+        "selected_inputs": selected_inputs,
+        "history": history,
+        "candidate_rows": candidate_rows,
+        "threshold_metric_rows": threshold_metric_rows,
+    }
+
+
+# ---------------------------------------------------------------------
+# Results and plots
+# ---------------------------------------------------------------------
+
+
+def save_results(
+    result,
+    model_config,
+    output_dir,
+):
+    """Save candidate metrics, selected path and experiment metadata."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    candidates_dataframe = pd.DataFrame(
+        result["candidate_rows"]
+    )
+
+    candidates_dataframe.to_csv(
+        output_dir / "ablation_candidates.csv",
+        index=False,
+    )
+
+    threshold_metrics_dataframe = pd.DataFrame(
+        result["threshold_metric_rows"]
+    )
+
+    threshold_metrics_dataframe.to_csv(
+        output_dir / "ablation_threshold_metrics.csv",
+        index=False,
+    )
+
+    history_dataframe = pd.DataFrame(result["history"])
+
+    history_dataframe["remaining_inputs"] = history_dataframe[
+        "remaining_inputs"
+    ].apply(json.dumps)
+
+    history_dataframe.to_csv(
+        output_dir / "ablation_history.csv",
+        index=False,
+    )
+
+    baseline = result["history"][0]
+    final = result["history"][-1]
+
+    metadata = {
+        "model": {
+            "class": model_config["class"],
+            "params": model_config.get("params", {}),
+        },
+        "initial_inputs": result["initial_inputs"],
+        "selected_inputs": result["selected_inputs"],
+        "removed_inputs": [
+            feature
+            for feature in result["initial_inputs"]
+            if feature not in result["selected_inputs"]
+        ],
+        "baseline": {
+            "average_precision_mean": baseline[
+                "average_precision_mean"
+            ],
+            "average_precision_std": baseline[
+                "average_precision_std"
+            ],
+            "roc_auc_mean": baseline["roc_auc_mean"],
+            "roc_auc_std": baseline["roc_auc_std"],
+        },
+        "final": {
+            "average_precision_mean": final[
+                "average_precision_mean"
+            ],
+            "average_precision_std": final[
+                "average_precision_std"
+            ],
+            "roc_auc_mean": final["roc_auc_mean"],
+            "roc_auc_std": final["roc_auc_std"],
+        },
+        "average_precision_improvement": (
+            final["average_precision_mean"]
+            - baseline["average_precision_mean"]
+        ),
+        "history": result["history"],
+    }
+
+    save_json(
+        metadata,
+        output_dir / "metadata.json",
+    )
+
+    return metadata
+
+
+def plot_metric_evolution(
+    history,
+    metric,
+    output_path,
+    title,
+):
+    """Plot mean metric and its standard deviation along the selected path."""
+    x = [row["n_inputs"] for row in history]
+    means = [row[f"{metric}_mean"] for row in history]
+    stds = [row[f"{metric}_std"] for row in history]
+
+    lower = np.asarray(means) - np.asarray(stds)
+    upper = np.asarray(means) + np.asarray(stds)
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+    ax.plot(
+        x,
+        means,
+        marker="o",
+        label="Mean",
+    )
+
+    ax.fill_between(
+        x,
+        lower,
+        upper,
+        alpha=0.2,
+        label="Mean ± std",
+    )
+
+    ax.set_title(title)
+    ax.set_xlabel("Number of remaining inputs")
+    ax.set_ylabel(metric.replace("_", " ").title())
     ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.legend()
+
     fig.tight_layout()
-    fig.savefig(output_path, dpi=160, bbox_inches="tight")
+    fig.savefig(output_path, dpi=150)
     plt.close(fig)
 
 
-def run_ablation(
-    config_path: Path,
-    manifest_path: Path,
-    model_name: str,
-    min_improvement: float,
-    output_root: Path,
-    mode: str,
-) -> None:
-    config, manifest = read_yaml(config_path), load_manifest(manifest_path)
-    dataset_info = manifest["dataset"]
-    if model_name not in MODEL_DEFINITIONS:
-        raise ValueError(f"Unsupported model '{model_name}'. This refactor currently supports LogisticRegressionModel02.")
-    model_config = next((item for item in config.get("models", []) if item.get("name") == model_name), None)
-    if model_config is None:
-        raise ValueError(f"Model '{model_name}' is not configured in {config_path}.")
+def save_plots(history, output_dir):
+    """Save the evolution plots for the selected ablation path."""
+    plots_dir = Path(output_dir) / "plots"
+    plots_dir.mkdir(parents=True, exist_ok=True)
 
-    experiment = config["experiment"]
-    cv_config = experiment["cv"]
-    beta = float(experiment["scoring"]["beta"])
-    thresholds = [float(value) for value in experiment["thresholds"]["values"]]
-    validate_thresholds(thresholds)
-    params = model_config.get("params", {}).copy()
-    target = dataset_info["target"]
-    id_columns = dataset_info.get("id_columns", [])
-
-    train = load_data_from_postgres(schema=dataset_info["schema"], version=dataset_info["version"], load_test=False)
-    definition = LogisticRegressionModel02(params=params)
-    missing = [column for column in definition.inputs + [target] + id_columns if column not in train.columns]
-    if missing:
-        raise ValueError(f"Dataset is missing required input/target/ID columns: {missing}")
-    X = train.drop(columns=[target] + id_columns)
-    y = train[target].astype(int)
-    if not set(y.unique()).issubset({0, 1}) or POSITIVE_CLASS not in y.unique():
-        raise ValueError(f"Target must contain classes 0 and 1; found {sorted(y.unique())}.")
-
-    cv = StratifiedKFold(
-        n_splits=int(cv_config["n_splits"]), shuffle=bool(cv_config["shuffle"]),
-        random_state=cv_config.get("random_state"),
+    plot_metric_evolution(
+        history=history,
+        metric="average_precision",
+        output_path=plots_dir / "average_precision_evolution.png",
+        title="Average Precision evolution",
     )
-    splits = list(cv.split(X, y))
-    all_transformed, input_mapping, fold_schema_metadata = discover_common_feature_schema(X, splits, params)
-    configured_features = model_config.get("features")
-    configured_selected_inputs = model_config.get("selected_inputs")
-    if configured_features is not None and configured_selected_inputs is not None:
+
+    plot_metric_evolution(
+        history=history,
+        metric="roc_auc",
+        output_path=plots_dir / "roc_auc_evolution.png",
+        title="ROC AUC evolution",
+    )
+
+
+# ---------------------------------------------------------------------
+# MLflow
+# ---------------------------------------------------------------------
+
+
+def log_model_configuration(model_config):
+    """Log model configuration parameters to the active MLflow run."""
+    mlflow.log_param("model_class", model_config["class"])
+
+    mlflow.log_param(
+        "inputs",
+        json.dumps(model_config["inputs"]),
+    )
+
+    for name, value in model_config.get("params", {}).items():
+        if isinstance(value, (dict, list, tuple)):
+            value = json.dumps(value, default=str)
+
+        mlflow.log_param(f"model_{name}", value)
+
+
+def log_ablation_results(result):
+    """Log selected-path metrics to MLflow."""
+    for row in result["history"]:
+        step = row["iteration"]
+
+        mlflow.log_metric(
+            "average_precision_mean",
+            row["average_precision_mean"],
+            step=step,
+        )
+
+        mlflow.log_metric(
+            "average_precision_std",
+            row["average_precision_std"],
+            step=step,
+        )
+
+        mlflow.log_metric(
+            "roc_auc_mean",
+            row["roc_auc_mean"],
+            step=step,
+        )
+
+        mlflow.log_metric(
+            "roc_auc_std",
+            row["roc_auc_std"],
+            step=step,
+        )
+
+    baseline = result["history"][0]
+    final = result["history"][-1]
+
+    mlflow.log_metric(
+        "average_precision_improvement",
+        final["average_precision_mean"]
+        - baseline["average_precision_mean"],
+    )
+
+    mlflow.log_metric(
+        "selected_n_inputs",
+        len(result["selected_inputs"]),
+    )
+
+
+# ---------------------------------------------------------------------
+# Model experiment
+# ---------------------------------------------------------------------
+
+
+def run_model_experiment(
+    model_name,
+    model_config,
+    dataframe,
+    target,
+    dataset_metadata,
+    experiment_config,
+    base_output_dir,
+):
+    """Run feature ablation for one model."""
+    initial_inputs = model_config.get("inputs")
+
+    if not isinstance(initial_inputs, list) or not initial_inputs:
         raise ValueError(
-            "Use either `features` or `selected_inputs` in the model YAML, not both."
+            f"Model '{model_name}' must define a non-empty inputs list."
         )
 
-    if configured_features is not None:
-        unknown = [name for name in configured_features if name not in all_transformed]
-        if unknown:
-            raise ValueError(
-                "YAML `features` must contain transformed feature names present "
-                f"in every CV fold. Unknown/non-common names: {unknown}"
-            )
-        initial_features = list(configured_features)
-    elif configured_selected_inputs is not None:
-        unknown_inputs = [
-            name for name in configured_selected_inputs
-            if name not in definition.inputs
-        ]
-        if unknown_inputs:
-            raise ValueError(
-                f"Unknown original inputs in `selected_inputs`: {unknown_inputs}"
-            )
-        selected_input_set = set(configured_selected_inputs)
-        initial_features = [
-            feature for feature in all_transformed
-            if input_mapping[feature] in selected_input_set
-        ]
-        missing_inputs = [
-            name for name in configured_selected_inputs
-            if not any(input_mapping[feature] == name for feature in initial_features)
-        ]
-        if missing_inputs:
-            raise ValueError(
-                "These selected inputs generated no transformed features common "
-                f"to all folds: {missing_inputs}"
-            )
-    else:
-        initial_features = all_transformed.copy()
-    if not initial_features:
-        raise ValueError("No transformed features available for ablation.")
+    if len(initial_inputs) != len(set(initial_inputs)):
+        raise ValueError(
+            f"Model '{model_name}' contains duplicated inputs."
+        )
 
-    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_dir = output_root / model_name / f"{run_id}_{mode}"
-    output_dir.mkdir(parents=True, exist_ok=False)
-    print(f"Model: {model_name} | Ablation mode: {mode}")
-    print(f"Inputs: {len(definition.inputs)} | Common transformed features: {len(all_transformed)}")
-    print(f"Initial features used for ablation: {len(initial_features)}")
+    missing_inputs = [
+        feature
+        for feature in initial_inputs
+        if feature not in dataset_metadata["feature_columns"]
+    ]
+
+    if missing_inputs:
+        raise ValueError(
+            f"Model '{model_name}' contains unknown inputs: {missing_inputs}"
+        )
+
+    if target not in dataframe.columns:
+        raise ValueError(f"Target column '{target}' is missing.")
+
+    model_config = copy.deepcopy(model_config)
+
+    # Generate the splits once and reuse them for every feature set.
+    cross_validation_config = experiment_config["cross_validation"]
+
+    splits = build_cross_validation_splits(
+        y=dataframe[target],
+        config=cross_validation_config,
+    )
+
+    ablation_config = experiment_config.get("ablation", {})
+    min_improvement = ablation_config.get("min_improvement", 0.0)
+
+    output_dir = base_output_dir / model_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Print the actual model output directory.
+    print(f"\nModel output directory:\n{output_dir.resolve()}\n")
+
+    # Log model-level parameters.
+    log_model_configuration(model_config)
+
+    mlflow.log_param("model_output_name", model_name)
+
+    # Log cross-validation configuration.
+    mlflow.log_param(
+        "cv_method",
+        cross_validation_config["method"],
+    )
+    mlflow.log_param("cv_n_splits", len(splits))
+    mlflow.log_param(
+        "cv_params",
+        json.dumps(cross_validation_config.get("params", {})),
+    )
+
+    mlflow.log_param("min_improvement", min_improvement)
+
+    thresholds = ablation_config.get(
+        "thresholds",
+        np.round(np.arange(0, 1.001, 0.05), 2).tolist(),
+    )
+
+    beta = ablation_config.get("beta", 1.0)
+
+    if (
+        not isinstance(thresholds, list)
+        or not thresholds
+        or any(
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not np.isfinite(value)
+            or not 0 <= value <= 1
+            for value in thresholds
+        )
+    ):
+        raise ValueError(
+            "'thresholds' must be a non-empty list of numbers between 0 and 1."
+        )
+
+    if len(thresholds) != len(set(thresholds)):
+        raise ValueError("Thresholds must not contain duplicates.")
+
+    if (
+        not isinstance(beta, (int, float))
+        or isinstance(beta, bool)
+        or not np.isfinite(beta)
+        or beta <= 0
+    ):
+        raise ValueError("'beta' must be a positive finite number.")
+
+    # Log validated configuration.
+    mlflow.log_param("thresholds", json.dumps(thresholds))
+    mlflow.log_param("beta", beta)
+
+    # Evaluate and save the baseline.
+    baseline_evaluation = evaluate_feature_set(
+        dataframe=dataframe,
+        target=target,
+        model_config=model_config,
+        inputs=initial_inputs,
+        splits=splits,
+        return_models=True,
+    )
+
+    # Register representative model metadata in MLflow.
+    first_baseline_model = baseline_evaluation["models"][0][1]
+
+    baseline_model_metadata = build_model_metadata(
+        model_name=model_config["class"],
+        model=first_baseline_model,
+        dataset_feature_columns=dataset_metadata["feature_columns"],
+    )
+
+    log_model_metadata(
+        model_name=model_config["class"],
+        metadata=baseline_model_metadata,
+    )
+
+    # Run backward ablation.
+    ablation_result = backward_ablation(
+        dataframe=dataframe,
+        target=target,
+        model_config=model_config,
+        splits=splits,
+        model_name=model_name,
+        thresholds=thresholds,
+        beta=beta,
+        baseline_evaluation=baseline_evaluation,
+        min_improvement=min_improvement,
+        dataset_feature_columns=dataset_metadata["feature_columns"],
+        output_dir=output_dir,
+    )
+
+    result = {
+        **ablation_result,
+        "initial_inputs": list(initial_inputs),
+    }
+
+    # Save local results and plots.
+    metadata = save_results(
+        result=result,
+        model_config=model_config,
+        output_dir=output_dir,
+    )
+
+    save_plots(
+        history=result["history"],
+        output_dir=output_dir,
+    )
+
+    # Log selected-path metrics and all local artifacts.
+    log_ablation_results(result)
+
+    mlflow.log_param(
+        "selected_inputs",
+        json.dumps(result["selected_inputs"]),
+    )
+
+    mlflow.log_param(
+        "removed_inputs",
+        json.dumps(metadata["removed_inputs"]),
+    )
+
+    mlflow.log_artifacts(str(output_dir))
+
+    return {
+        "selected_inputs": result["selected_inputs"],
+        "history": result["history"],
+        "metadata": metadata,
+        "output_dir": str(output_dir),
+    }
+
+
+# ---------------------------------------------------------------------
+# Experiment entry point
+# ---------------------------------------------------------------------
+
+
+def run_experiment(config):
+    """Run feature ablation for exactly one model."""
+    experiment_config = config["experiment"]
+
+    dataset_manifest = load_dataset_manifest(
+        config["dataset"]["manifest"]
+    )
+
+    dataframe, target = load_training_data(dataset_manifest)
+
+    validate_binary_target(dataframe[target])
+
+    dataset_metadata = build_dataset_metadata(
+        dataframe,
+        dataset_manifest,
+    )
+
+    # Dataset metadata belongs to the parent experiment run.
+    log_dataset_metadata(dataset_metadata)
+
+    model_configs = get_model_configs(config)
+
+    if len(model_configs) != 1:
+        raise ValueError(
+            "Feature ablation supports exactly one model per experiment. "
+            "Use a separate experiment configuration for each model."
+        )
+
+    base_output_dir = resolve_output_dir(
+        config,
+        Path("outputs/feature_ablation")
+        / experiment_config["name"],
+    )
+
+    print(f"\nExperiment output directory:\n{base_output_dir.resolve()}")
+
+    model_entry = model_configs[0]
+    model_name = model_entry["output_name"]
+    model_config = model_entry["config"]
+
+    print(f"\nRunning feature ablation: {model_name}")
+
+    with mlflow.start_run(
+        run_name=model_entry["name"],
+        nested=True,
+    ):
+        result = run_model_experiment(
+            model_name=model_name,
+            model_config=model_config,
+            dataframe=dataframe,
+            target=target,
+            dataset_metadata=dataset_metadata,
+            experiment_config=experiment_config,
+            base_output_dir=base_output_dir,
+        )
+
+    print("\n" + "=" * 65)
+    print("FEATURE ABLATION COMPLETED")
+    print("=" * 65)
+
+    print(f"\nOutput directory:\n{Path(result['output_dir']).resolve()}")
+
+    print(f"\nInitial inputs: {len(result['metadata']['initial_inputs'])}")
+    print(f"Selected inputs: {len(result['selected_inputs'])}")
+
+    print(f"\nSelected inputs:\n{result['selected_inputs']}")
+
+    baseline = result["history"][0]
+    final = result["history"][-1]
+
+    print("\nFinal metrics")
+    print("-" * 65)
+
     print(
-        "Starting selection: "
-        + (
-            f"selected_inputs={configured_selected_inputs}"
-            if configured_selected_inputs is not None
-            else f"features={configured_features}"
-            if configured_features is not None
-            else "all transformed features"
-        )
+        "Average Precision: "
+        f"{baseline['average_precision_mean']:.5f} "
+        "-> "
+        f"{final['average_precision_mean']:.5f}"
     )
-    print(f"CV: {cv_config['n_splits']} folds | beta={beta} | thresholds={thresholds}")
 
-    all_summaries, all_folds, all_thresholds = [], [], []
-    accepted_path_thresholds, elimination_records = [], []
-    current_features = initial_features.copy()
-    experiment_name = experiment["name"]
-    mlflow.set_tracking_uri(f"sqlite:///{PROJECT_ROOT / 'mlflow.db'}")
-    mlflow.set_experiment(experiment_name)
+    print(
+        "ROC AUC: "
+        f"{baseline['roc_auc_mean']:.5f} "
+        "-> "
+        f"{final['roc_auc_mean']:.5f}"
+    )
 
-    with mlflow.start_run(run_name=f"feature_ablation_{model_name}_{mode}_{run_id}"):
-        for key, value in {
-            "task": "feature_ablation", "model": model_name, "ablation_mode": mode,
-            "data_version": dataset_info["version"], "dataset_schema": dataset_info["schema"],
-            "target": target, "positive_class": POSITIVE_CLASS, "n_rows": len(train),
-            "n_inputs": len(definition.inputs), "n_transformed_features_common": len(all_transformed),
-            "n_initial_model_features": len(initial_features),
-            "selection_mode": (
-                "original_inputs" if configured_selected_inputs is not None
-                else "transformed_features" if configured_features is not None
-                else "all_transformed_features"
-            ),
-            "n_selected_inputs": (
-                len(configured_selected_inputs)
-                if configured_selected_inputs is not None else 0
-            ),
-            "selected_inputs": json.dumps(
-                configured_selected_inputs or [], ensure_ascii=False
-            ),
-            "n_configured_transformed_features": (
-                len(configured_features) if configured_features is not None else 0
-            ),
-            "n_splits": int(cv_config["n_splits"]),
-            "shuffle": bool(cv_config["shuffle"]), "random_state": cv_config.get("random_state"),
-            "beta": beta, "thresholds": json.dumps(thresholds),
-            "min_improvement": min_improvement, "selection_metric": "mean_fold_average_precision",
-            "model_params": json.dumps(params, default=str),
-        }.items():
-            mlflow.log_param(key, value)
-        mlflow.log_artifact(str(config_path), artifact_path="config")
-        mlflow.log_artifact(str(manifest_path), artifact_path="dataset")
+    print("=" * 65)
 
-        baseline, folds, threshold_rows = evaluate_feature_set(
-            X, y, current_features, params, splits, 0, None, thresholds, beta, mode
-        )
-        all_summaries.append({**baseline, "is_current_set": True})
-        all_folds.extend(folds)
-        all_thresholds.extend(threshold_rows)
-        accepted_path_thresholds.extend([{**row, "path_point": "baseline", "path_label": "Baseline"} for row in threshold_rows])
-        current_ap = baseline["ap_mean"]
-        print(f"Baseline AP: {current_ap:.6f} ± {baseline['ap_std']:.6f}")
-
-        iteration = 1
-        while True:
-            if mode == "individual":
-                candidates = {feature: [feature] for feature in current_features}
-            else:
-                candidates = {}
-                for feature in current_features:
-                    input_name = input_mapping[feature]
-                    candidates.setdefault(input_name, [])
-                    candidates[input_name].append(feature)
-            if len(candidates) <= 1:
-                break
-
-            candidate_results = []
-            candidate_thresholds = {}
-            print(f"\nIteration {iteration}: testing removal of {len(candidates)} {mode} candidates")
-            for candidate_name, features_to_remove in candidates.items():
-                candidate_features = [name for name in current_features if name not in set(features_to_remove)]
-                summary, fold_rows, threshold_rows = evaluate_feature_set(
-                    X, y, candidate_features, params, splits, iteration,
-                    candidate_name, thresholds, beta, mode,
-                )
-                candidate_results.append(summary)
-                candidate_thresholds[candidate_name] = threshold_rows
-                all_summaries.append({**summary, "is_current_set": False})
-                all_folds.extend(fold_rows)
-                all_thresholds.extend(threshold_rows)
-
-            candidate_results.sort(key=lambda row: row["ap_mean"], reverse=True)
-            best = candidate_results[0]
-            improvement = best["ap_mean"] - current_ap
-            print(f"Best removal: {best['candidate_removed']} | AP={best['ap_mean']:.6f} | delta={improvement:+.6f}")
-            if improvement <= min_improvement:
-                print(f"Stopping: no removal exceeded minimum AP improvement ({min_improvement:.8f}).")
-                break
-
-            removed = best["candidate_removed"]
-            removed_features = candidates[removed]
-            current_features = [name for name in current_features if name not in set(removed_features)]
-            elimination_records.append({
-                "iteration": iteration, "ablation_mode": mode,
-                "removed_candidate": removed,
-                "removed_features": json.dumps(removed_features, ensure_ascii=False),
-                "ap_before": current_ap, "ap_after": best["ap_mean"],
-                "ap_improvement": improvement, "ap_after_std": best["ap_std"],
-                "n_features_after": len(current_features),
-                "remaining_features": json.dumps(current_features, ensure_ascii=False),
-            })
-            accepted_path_thresholds.extend([
-                {**row, "path_point": f"iteration_{iteration}", "path_label": f"Remove {removed}"}
-                for row in candidate_thresholds[removed]
-            ])
-            current_ap = best["ap_mean"]
-            iteration += 1
-
-        final_summary, final_folds, final_thresholds = evaluate_feature_set(
-            X, y, current_features, params, splits, iteration, None, thresholds, beta, mode
-        )
-        summaries_df = pd.DataFrame(all_summaries)
-        folds_df = pd.DataFrame(all_folds)
-        thresholds_df = pd.DataFrame(all_thresholds)
-        elimination_df = pd.DataFrame(elimination_records)
-        path_threshold_df = pd.DataFrame(accepted_path_thresholds)
-        path_summary_df = (
-            path_threshold_df.groupby(["path_point", "path_label", "threshold"], sort=False)["fbeta"]
-            .agg(["mean", "std"]).reset_index()
-            .rename(columns={"mean": "fbeta_mean", "std": "fbeta_std"})
-        )
-
-        outputs = {
-            "candidate_summary.csv": summaries_df,
-            "candidate_fold_metrics.csv": folds_df,
-            "candidate_threshold_metrics.csv": thresholds_df,
-            "elimination_path.csv": elimination_df,
-            "accepted_path_threshold_metrics.csv": path_threshold_df,
-            "accepted_path_threshold_summary.csv": path_summary_df,
-            "final_feature_set_fold_metrics.csv": pd.DataFrame(final_folds),
-            "final_feature_set_threshold_metrics.csv": pd.DataFrame(final_thresholds),
-        }
-        output_paths = []
-        for filename, dataframe in outputs.items():
-            path = output_dir / filename
-            dataframe.to_csv(path, index=False)
-            output_paths.append(path)
-
-        metadata = {
-            "model": model_name, "ablation_mode": mode, "model_params": params,
-            "dataset_schema": dataset_info["schema"], "dataset_version": dataset_info["version"],
-            "target": target, "n_rows": len(train), "inputs": definition.inputs,
-            "n_inputs": len(definition.inputs), "n_transformed_features_common": len(all_transformed),
-            "transformed_features_common": all_transformed,
-            "feature_to_input": input_mapping,
-            "fold_transformed_feature_schema": fold_schema_metadata,
-            "selection_mode": (
-                "original_inputs" if configured_selected_inputs is not None
-                else "transformed_features" if configured_features is not None
-                else "all_transformed_features"
-            ),
-            "configured_selected_inputs": configured_selected_inputs,
-            "configured_transformed_features": configured_features,
-            "initial_model_features": initial_features, "selected_model_features": current_features,
-            "n_initial_model_features": len(initial_features), "n_selected_model_features": len(current_features),
-            "cv": {"n_splits": int(cv_config["n_splits"]), "shuffle": bool(cv_config["shuffle"]), "random_state": cv_config.get("random_state")},
-            "beta": beta, "thresholds": thresholds, "selection_metric": "mean fold Average Precision",
-            "min_improvement": min_improvement,
-            "final_ap_mean": final_summary["ap_mean"], "final_ap_std": final_summary["ap_std"],
-            "note": "The CV score is used for feature selection and is not an unbiased final performance estimate. Use nested CV or a separate validation set for final evaluation.",
-        }
-        metadata_path = output_dir / "ablation_metadata.json"
-        metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
-        output_paths.append(metadata_path)
-
-        plot_path = output_dir / "fbeta_vs_threshold_accepted_path.png"
-        plot_ablation_path(path_summary_df, beta, plot_path)
-        for _, row in summaries_df.iterrows():
-            tag = sanitize_metric_name(
-                f"iteration_{int(row['iteration'])}_{row['candidate_removed'] or 'baseline'}"
-            )
-            mlflow.log_metric(f"{tag}_ap_mean", float(row["ap_mean"]))
-            mlflow.log_metric(f"{tag}_ap_std", float(row["ap_std"]))
-            mlflow.log_metric(f"{tag}_n_features", int(row["n_features"]))
-        for _, row in path_summary_df.iterrows():
-            step = int(round(float(row["threshold"]) * 100))
-            mlflow.log_metric(f"{row['path_point']}_fbeta_mean", float(row["fbeta_mean"]), step=step)
-            if pd.notna(row["fbeta_std"]):
-                mlflow.log_metric(f"{row['path_point']}_fbeta_std", float(row["fbeta_std"]), step=step)
-        mlflow.log_metric("final_ap_mean", final_summary["ap_mean"])
-        mlflow.log_metric("final_ap_std", final_summary["ap_std"])
-        mlflow.log_param("n_selected_model_features", len(current_features))
-        mlflow.log_artifact(str(metadata_path), artifact_path="metadata")
-        for path in output_paths[:-1]:
-            mlflow.log_artifact(str(path), artifact_path="tables")
-        mlflow.log_artifact(str(plot_path), artifact_path="plots")
-
-    print("\nAblation completed.")
-    print(f"Mode: {mode}")
-    print(f"Selected transformed features ({len(current_features)}):")
-    for feature in current_features:
-        print(f"  - {feature}")
-    print(f"Final AP: {final_summary['ap_mean']:.6f} ± {final_summary['ap_std']:.6f}")
-    print(f"Results: {output_dir}")
-    print(f"MLflow experiment: {experiment_name}")
+    return result
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Backward ablation on transformed features.")
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--dataset-manifest", type=Path, required=True)
-    parser.add_argument("--model", choices=sorted(MODEL_DEFINITIONS), required=True)
-    parser.add_argument("--mode", choices=["individual", "group"], default="individual",
-                        help="Remove one transformed column or all columns from one original input.")
-    parser.add_argument("--min-improvement", type=float, default=0.0)
-    parser.add_argument("--output-root", type=Path, default=Path("outputs/feature_ablation"))
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run backward feature ablation."
+    )
+
+    parser.add_argument(
+        "--config",
+        required=True,
+        help="Path to the experiment YAML configuration.",
+    )
+
     args = parser.parse_args()
-    if args.min_improvement < 0:
-        parser.error("--min-improvement must be >= 0.")
-    run_ablation(
-        config_path=args.config.resolve(), manifest_path=args.dataset_manifest.resolve(),
-        model_name=args.model, min_improvement=args.min_improvement,
-        output_root=args.output_root.resolve(), mode=args.mode,
+
+    config = read_yaml(args.config)
+
+    experiment_name = config["experiment"]["name"]
+
+    configure_mlflow(
+        experiment_name=experiment_name,
+        tracking_uri=config["experiment"].get("tracking_uri"),
     )
+
+    with mlflow.start_run(
+        run_name=f"{experiment_name}_feature_ablation"
+    ):
+        run_experiment(config)
 
 
 if __name__ == "__main__":

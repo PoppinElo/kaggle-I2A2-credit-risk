@@ -1,14 +1,30 @@
-from typing import Any
-
 from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
 
 
-def build_logistic_regression(
-    params: dict[str, Any] | None = None,
-) -> LogisticRegression:
-    model_params = {"max_iter": 1000}
+def build_logistic_regression(params=None):
 
-    if params:
-        model_params.update(params)
+    params = params or {}
 
-    return LogisticRegression(**model_params)
+    return LogisticRegression(**params)
+
+
+def build_random_forest(params=None):
+
+    params = params or {}
+
+    return RandomForestClassifier(**params)
+
+
+def build_xgboost(params=None):
+
+    try:
+        from xgboost import XGBClassifier
+    except ImportError as exc:
+        raise ImportError(
+            "XGBoost no está instalado. Instala la dependencia xgboost."
+        ) from exc
+
+    params = params or {}
+
+    return XGBClassifier(**params)
