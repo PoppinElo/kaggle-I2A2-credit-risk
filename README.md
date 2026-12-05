@@ -1,289 +1,327 @@
 # I2A2 Peru — Bank Credit Risk Evaluation
 
-End-to-end project for credit risk evaluation, covering data ingestion, data transformation, exploratory analysis, feature engineering, predictive modeling, model evaluation, and experiment tracking.
+An end-to-end machine learning project focused on evaluating credit risk for bank loan applicants in Peru.
 
-## Overview
+The project covers the complete modeling workflow, from raw data ingestion and database management to feature engineering, exploratory data analysis, model experimentation, evaluation, and final prediction generation.
 
-This project addresses the **I2A2 Peru — Bank Credit Risk Evaluation** classification problem. Its objective is to predict whether a bank credit applicant represents a good or bad credit risk based on information available in the application.
+The repository is organized around reproducible data processing and model experimentation, with a modular architecture designed to support different feature sets, model families, and evaluation strategies.
 
-The work is organized as a data pipeline that connects several stages:
+---
 
-1. **Data ingestion and ETL:** loading, transforming, and organizing raw data into structured datasets.
-2. **Data analysis:** examining data quality, distributions, relationships, and potential patterns relevant to credit risk.
-3. **Feature engineering:** creating and transforming variables based on exploratory findings and domain assumptions.
-4. **Predictive modeling:** building classification models and evaluating alternative feature representations.
-5. **Experiment tracking:** recording model configurations, parameters, metrics, and cross-validation results using MLflow.
+## 1. Project Overview
 
-The project is developed iteratively. Each stage produces inputs and artifacts that support subsequent analysis and experimentation.
+The objective is to predict the credit risk associated with bank loan applicants using demographic, financial, and credit-history information.
 
-## Problem definition
+The target variable is `good_credit_risk`, which indicates whether an applicant represents a good or bad credit risk.
 
-The target variable is `good_credit_risk`:
+The project follows a structured workflow:
 
-| Value | Interpretation |
-|---|---|
-| `0` | Bad credit risk |
-| `1` | Good credit risk |
+1. **Data ingestion and storage:** Retrieve raw competition data and manage datasets in PostgreSQL.
+2. **Data understanding and analysis:** Explore distributions, relationships, missing values, and relevant patterns.
+3. **Feature engineering:** Build versioned datasets with progressively developed features.
+4. **Model development:** Implement different classification algorithms through a common model interface.
+5. **Model experimentation:** Evaluate models through cross-validation and feature ablation.
+6. **Model tracking:** Record parameters, metrics, configurations, and artifacts using MLflow.
+7. **Final training and prediction:** Train selected models on the complete training dataset and generate Kaggle submissions.
 
-The competition uses the **F-Beta Score with β = 0.5** as its evaluation metric. This metric gives greater weight to precision than recall, reflecting the business cost of classifying a bad-risk applicant as a good-risk applicant.
+---
 
-Consequently, model evaluation considers not only aggregate metrics but also precision, recall, specificity, and the confusion matrix, with particular attention to false positives for class `1`.
-
-## Project workflow
-
-### 1. Data ingestion and ETL
-
-The project uses PostgreSQL to organize processed datasets and provide a consistent source for downstream analysis and modeling.
-
-The ETL components are responsible for loading and preparing the data, while dataset versions make it possible to distinguish between different processing and feature engineering stages.
-
-The current workflow uses the `processed` schema and versioned tables such as:
-
-- `credit_applications_train_v00`
-- `credit_applications_train_v01`
-- `credit_applications_train_v02`
-
-The Python implementation is located primarily in:
-
-- `src/database.py`
-- `src/etl.py`
-
-Database connection parameters are managed through environment variables rather than being stored directly in the source code.
-
-### 2. Exploratory data analysis
-
-The exploratory analysis examines the structure and quality of the original dataset, including:
-
-- Dataset dimensions and variable types.
-- Missing values and identifier consistency.
-- Target distribution and class imbalance.
-- Numerical and categorical variable distributions.
-- Relationships between candidate predictors and the target.
-- Potential patterns that may inform feature engineering.
-
-The initial training dataset contains 700 observations, with a target distribution of 70% bad-risk cases and 30% good-risk cases.
-
-The analysis is documented in:
-
-- `notebooks/01_data_understanding.ipynb`
-- `notebooks/03_eda_distribucion_gcr_processed_v02.ipynb`
-
-### 3. Feature engineering
-
-Feature engineering is developed through successive dataset versions. Transformations are informed by exploratory analysis, semantic interpretation of variables, and hypotheses about potentially useful representations.
-
-The current work includes:
-
-- Ordinal representations for selected categorical variables.
-- Binary indicators for specific conditions.
-- Grouping and recoding of categorical variables.
-- Numerical transformations, including the logarithm of credit amount.
-- Alternative representations for variables whose natural ordering is uncertain.
-
-The transformations are implemented in separate modules to keep the different versions explicit and reproducible.
-
-Current implementations:
-
-- `src/feature_engineering/feature_engineering_v01.py`
-- `src/feature_engineering/feature_engineering_v02.py`
-
-The resulting datasets are versioned and stored separately in PostgreSQL.
-
-An important consideration throughout this stage is avoiding data leakage. Transformations that estimate parameters from the data must be fitted using only the training portion of each cross-validation fold.
-
-### 4. Predictive modeling
-
-The initial modeling stage uses logistic regression as a baseline. Subsequent experiments investigate whether alternative feature representations improve predictive performance.
-
-The modeling pipeline separates variables into groups according to their intended treatment:
-
-- Numerical variables.
-- Ordinal variables.
-- Rank-based variables.
-- Binary variables.
-- Categorical variables.
-
-Preprocessing is incorporated into scikit-learn pipelines so that transformations are fitted within each training fold.
-
-Current model definitions include:
-
-- `src/models/definitions/logistic_regression_01.py`
-- `src/models/definitions/logistic_regression_02.py`
-
-The project also contains modules for additional model definitions and shared modeling components.
-
-### 5. Model evaluation and experimentation
-
-Model evaluation is based on stratified cross-validation, using consistent folds to make comparisons between experiments more meaningful.
-
-The evaluation considers:
-
-- F0.5 Score.
-- Precision and recall.
-- ROC-AUC.
-- Average Precision.
-- Brier Score.
-- Balanced Accuracy.
-- Specificity and false positive rate.
-- Confusion matrix.
-
-Out-of-fold predictions are also used to examine model performance across different classification thresholds.
-
-The current baseline comparison uses five-fold cross-validation on `processed_v02`.
-
-| Metric | Logistic Regression 01 | Logistic Regression 02 |
-|---|---:|---:|
-| ROC-AUC | 0.7602 | 0.7703 |
-| Average Precision | 0.5781 | 0.5819 |
-| F0.5 | 0.5261 | 0.5313 |
-| Precision | 0.4966 | 0.5017 |
-| Recall | 0.6905 | 0.6952 |
-| Brier Score | 0.1970 | 0.1933 |
-
-These values correspond to pooled out-of-fold predictions at a classification threshold of 0.50. The results show a modest improvement in the second feature representation; further experiments are needed to determine whether the difference is stable and meaningful.
-
-The cross-validation workflow is implemented in:
-
-- `src/experiments/run_cross_validation.py`
-- `configs/experiments/cross_validation.yaml`
-
-### 6. Experiment tracking and model monitoring
-
-MLflow is used to organize and track modeling experiments.
-
-The tracking workflow records relevant information such as:
-
-- Model configurations and hyperparameters.
-- Dataset and feature information.
-- Cross-validation metrics.
-- Experiment runs and associated artifacts.
-
-This makes it possible to compare experiments, inspect previous results, and maintain a record of the modeling process.
-
-The tracking implementation is located in:
-
-- `src/tracking.py`
-
-At the current stage, the focus is on experiment tracking and evaluation during model development. Monitoring of a deployed model, including production predictions and data or model drift, remains a potential extension of the project.
-
-## Repository structure
+## 2. Repository Structure
 
 ```text
 .
 ├── configs/
 │   ├── datasets/
-│   └── experiments/
+│   │   ├── processed_v00.yaml
+│   │   ├── processed_v01.yaml
+│   │   └── processed_v02.yaml
+│   ├── experiments/
+│   │   ├── ablation/
+│   │   └── cross_validation/
+│   └── models_for_train/
+│
+├── data/
+│   └── raw/
+│
+├── docs/
 │
 ├── notebooks/
 │   ├── 01_data_understanding.ipynb
 │   ├── 02_baseline_modeling.ipynb
 │   └── 03_eda_distribucion_gcr_processed_v02.ipynb
 │
+├── outputs/
+│
 ├── src/
-│   ├── configs/
-│   │   └── datasets/
-│   ├── experiments/
-│   │   └── run_cross_validation.py
-│   ├── feature_engineering/
-│   │   ├── feature_engineering_v01.py
-│   │   └── feature_engineering_v02.py
-│   ├── models/
-│   │   ├── cores.py
-│   │   └── definitions/
 │   ├── database.py
 │   ├── etl.py
+│   │
+│   ├── experiments/
+│   │   ├── common.py
+│   │   ├── run_cross_validation.py
+│   │   ├── run_feature_ablation.py
+│   │   └── splitting.py
+│   │
+│   ├── features/
+│   │   ├── registry.py
+│   │   └── feature_engineering/
+│   │       ├── feature_engineering_v01.py
+│   │       └── feature_engineering_v02.py
+│   │
+│   ├── models/
+│   │   ├── base.py
+│   │   ├── cores.py
+│   │   ├── factory.py
+│   │   ├── preprocessing.py
+│   │   └── definitions/
+│   │       ├── logistic_regression.py
+│   │       ├── random_forest.py
+│   │       ├── weird_logistic_regression.py
+│   │       └── xgboost.py
+│   │
+│   ├── run_final_training.py
 │   └── tracking.py
 │
-├── .gitignore
 ├── inspect_notebook.py
+├── README.md
 └── requirements.txt
 ```
 
-Data files, local environment variables, MLflow tracking files, and generated experiment outputs are kept outside version control.
+### Main components
 
-## Setup
+| Component | Responsibility |
+|---|---|
+| `configs/datasets/` | Dataset manifests defining processed dataset versions and their configuration. |
+| `configs/experiments/` | Configuration files for cross-validation and feature ablation experiments. |
+| `configs/models_for_train/` | Configurations for final model training and prediction generation. |
+| `src/database.py` | Database connection and PostgreSQL utilities. |
+| `src/etl.py` | Data extraction, loading, and retrieval operations. |
+| `src/features/` | Feature engineering logic and feature registry. |
+| `src/models/` | Base model interface, preprocessing, model cores, factory, and model definitions. |
+| `src/experiments/` | Shared experiment utilities, data splitting, cross-validation, and feature ablation. |
+| `src/tracking.py` | MLflow tracking utilities. |
+| `src/run_final_training.py` | Final model training and Kaggle submission generation. |
+| `notebooks/` | Exploratory data analysis and initial modeling investigations. |
+| Metabase | SQL-based data exploration, interactive visualizations, and future analytical dashboards. |
+| `outputs/` | Generated experiment results, trained models, metadata, and submissions. |
 
-### Requirements
+---
 
-- kagglehub==1.0.2
-- pandas==2.3.3
-- numpy==2.2.6
-- scipy==1.15.3
+## 3. Data Pipeline
 
-- SQLAlchemy==2.0.44
-- psycopg2-binary==2.9.13
-- python-dotenv==1.2.2
+Raw competition files are stored locally under `data/raw/`.
 
-- scikit-learn==1.7.2
+The project uses PostgreSQL to manage processed datasets and make them available to downstream experiments.
 
-- mlflow==3.14.0
+The data workflow is organized into the following stages:
 
-- matplotlib==3.10.6
-- seaborn==0.13.2
-
-- PyYAML==6.0.3
-
-- ipython==8.30.0
-
-- jupyterlab==4.4.7
-
-### 1. Clone the repository
-
-```bash
-git clone <repository-url>
-cd <repository-directory>
+```text
+Kaggle Dataset
+      |
+      v
+  Raw Files
+      |
+      v
+ Data Ingestion
+      |
+      v
+  PostgreSQL
+      |
+      +----------------------+
+      |                      |
+      v                      v
+  Jupyter                Metabase
+  Notebooks              SQL Analysis
+      |                  Visualizations
+      |                  Dashboards
+      |                      |
+      +----------+-----------+
+                 |
+                 v
+          Feature Engineering
+                 |
+                 v
+          Versioned Datasets
+                 |
+                 v
+           Model Experiments
+                 |
+                 v
+          MLflow Tracking
+                 |
+                 v
+       Final Training & Submission
 ```
 
-### 2. Create and activate the Python environment
+### Dataset versions
 
-For example, using Conda:
+Dataset configurations are maintained independently under `configs/datasets/`.
 
-```bash
-conda create -n credit-risk python=3.10
-conda activate credit-risk
+| Manifest | Description |
+|---|---|
+| `processed_v00.yaml` | Initial processed dataset version. |
+| `processed_v01.yaml` | Dataset version with additional feature engineering. |
+| `processed_v02.yaml` | Further processed dataset version used in recent modeling experiments. |
+
+This approach keeps dataset definitions separate from model and experiment configurations.
+
+Processed datasets are stored in PostgreSQL rather than being maintained as local CSV files under `data/processed/`.
+
+---
+
+## 4. Exploratory Data Analysis and Visualization
+
+Exploratory data analysis is conducted using both Python notebooks and Metabase, combining programmatic analysis with interactive data exploration.
+
+The project uses:
+
+- **Jupyter Notebooks:** For statistical analysis, data profiling, feature exploration, and visualization using Python.
+- **Metabase:** For querying processed datasets, exploring data distributions, creating visualizations, and developing interactive analytical views.
+
+Metabase connects to the PostgreSQL database, allowing processed datasets to be explored directly without requiring additional data exports.
+
+### Current progress
+
+The analysis workflow currently includes:
+
+- Initial data understanding and exploration.
+- Exploratory analysis of the processed dataset, including feature distributions and credit-risk patterns.
+- SQL-based exploration and visualizations through Metabase.
+
+### Future development
+
+The next step is to consolidate the most relevant analytical findings into interactive Metabase dashboards.
+
+These dashboards will provide a more structured view of the dataset, its characteristics, and the patterns identified throughout the exploratory analysis.
+
+This integration complements the Python-based analytical workflow and provides an additional layer for communicating data insights.
+
+---
+
+## 5. Feature Engineering
+
+Feature engineering is organized into versioned modules under `src/features/feature_engineering/`.
+
+Each version builds upon the previous dataset version, allowing the evolution of the feature set to remain traceable.
+
+The feature registry in `src/features/registry.py` centralizes the association between feature types and their corresponding transformations.
+
+This makes preprocessing reusable across different model definitions and reduces duplicated transformation logic.
+
+---
+
+## 6. Model Architecture
+
+Models follow a common interface based on scikit-learn estimator conventions.
+
+The architecture separates model behavior, preprocessing, estimator construction, and model instantiation.
+
+| Module | Responsibility |
+|---|---|
+| `base.py` | Common model interface and training/prediction behavior. |
+| `cores.py` | Construction of the underlying classification estimators. |
+| `preprocessing.py` | Shared preprocessing components. |
+| `definitions/` | Concrete model definitions and their specific configurations. |
+| `factory.py` | Model instantiation from declarative configurations. |
+
+### Supported model families
+
+The repository currently includes definitions for:
+
+- Logistic Regression
+- Random Forest
+- XGBoost
+- Custom Logistic Regression variants with model-specific preprocessing.
+
+The common interface allows experiment scripts to work with different models without depending on their internal implementation.
+
+Model configurations define the inputs, parameters, and preprocessing behavior where applicable.
+
+---
+
+## 7. Model Experimentation
+
+Experiments are configuration-driven and implemented under `src/experiments/`.
+
+### Cross-validation
+
+`run_cross_validation.py` evaluates one or multiple models using configured data-splitting strategies.
+
+Supported splitting strategies include:
+
+- Stratified K-Fold
+- Stratified Shuffle Split
+
+The same data splits are reused across the models being compared within an experiment, ensuring consistent evaluation conditions.
+
+The workflow records metrics across splits and generates summary results for model comparison.
+
+### Feature ablation
+
+`run_feature_ablation.py` implements backward feature ablation.
+
+The process starts with a baseline feature set and evaluates the impact of removing individual features.
+
+Candidate feature removals are evaluated using the same data splits as the baseline. A removal is accepted or rejected according to the configured selection criterion.
+
+This provides a structured way to investigate feature relevance and simplify model inputs.
+
+### Experiment configuration
+
+Experiment configurations are maintained in:
+
+```text
+configs/experiments/
+├── ablation/
+└── cross_validation/
 ```
 
-Install the project dependencies:
+These directories are intentionally left without predefined experiment configurations. New YAML files can be added as experiments are designed.
 
-```bash
-pip install -r requirements.txt
-```
+Both experiment workflows receive their configuration through a YAML file.
 
-### 3. Configure environment variables
-
-Create a `.env` file in the project root with the database connection parameters:
-
-```env
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=your_db
-DB_USER=your_user
-DB_PASSWORD=your_password
-```
-
-Use your own local credentials. The `.env` file must not be committed to version control.
-
-### 4. Prepare the database
-
-Create the PostgreSQL database and configure the `processed` schema and the required versioned tables according to the ETL workflow.
-
-The raw competition files should be placed in the appropriate local data directory. They are not included in this repository.
-
-## Running experiments
-
-The cross-validation workflow can be launched from the project root:
+Example execution:
 
 ```bash
 python -m src.experiments.run_cross_validation \
-    --config configs/experiments/cross_validation.yaml \
-    --dataset-manifest src/configs/datasets/processed_v02.yaml
+    --config configs/experiments/cross_validation/<experiment>.yaml
 ```
 
-The dataset manifest specifies the dataset version used by the experiment. In this example, the workflow uses `processed_v02`.
+```bash
+python -m src.experiments.run_feature_ablation \
+    --config configs/experiments/ablation/<experiment>.yaml
+```
 
-## MLflow
+---
 
-To inspect locally tracked experiments, launch the MLflow UI from the project root:
+## 8. Model Evaluation and Tracking
+
+Experiment results are tracked using MLflow.
+
+The tracking workflow records relevant information such as:
+
+- Model parameters.
+- Dataset metadata.
+- Experiment configuration.
+- Evaluation metrics.
+- Feature information.
+- Generated artifacts.
+
+The main evaluation metrics include:
+
+| Metric | Purpose |
+|---|---|
+| Average Precision | Evaluate precision-recall performance, particularly relevant for imbalanced classification. |
+| ROC-AUC | Measure the model's ability to rank positive and negative observations. |
+| Brier Score | Evaluate the quality of predicted probabilities. |
+| Balanced Accuracy | Account for performance across both target classes. |
+| Precision | Measure the proportion of positive predictions that are correct. |
+| Recall | Measure the proportion of actual positive observations identified by the model. |
+| F2 Score | Give greater weight to recall than precision. |
+
+Threshold-dependent metrics are evaluated separately from ranking metrics, allowing model performance to be analyzed under different classification thresholds.
+
+MLflow can be accessed locally through:
 
 ```bash
 mlflow ui --host 127.0.0.1 --port 5000
@@ -295,39 +333,195 @@ Then open:
 http://127.0.0.1:5000
 ```
 
-The local tracking interface allows experiment runs, parameters, metrics, and artifacts to be inspected and compared.
+---
 
-## Current status
+## 9. Best Performing Models
 
-The project is under active development.
+This section tracks the three strongest model configurations evaluated so far.
 
-| Component | Status |
-|---|---|
-| Initial data understanding and EDA | Completed |
-| PostgreSQL-based data organization | Implemented |
-| Versioned ETL and processed datasets | Implemented |
-| Feature engineering versions 01 and 02 | Implemented |
-| Logistic regression baselines | Evaluated |
-| Cross-validation workflow | Implemented |
-| MLflow experiment tracking | Implemented |
-| Feature ablation experiments | Next modeling stage |
-| Evaluation of additional model families | Pending |
-| Production model deployment and monitoring | Future work |
+It is intended to be updated as new experiments are completed and better configurations are identified.
 
-## Future directions
+### Current Top 3
+
+| Rank | Model | Dataset | Selection Criteria | Main Results | Status |
+|---|---|---|---|---|---|
+| 1 | TBD | TBD | TBD | TBD | Pending |
+| 2 | TBD | TBD | TBD | TBD | Pending |
+| 3 | TBD | TBD | TBD | TBD | Pending |
+
+### Model details
+
+#### 1. Best Model — TBD
+
+- **Model:** TBD
+- **Dataset version:** TBD
+- **Feature set:** TBD
+- **Hyperparameters:** TBD
+- **Evaluation strategy:** TBD
+- **Average Precision:** TBD
+- **ROC-AUC:** TBD
+- **Brier Score:** TBD
+- **Precision / Recall / F-score:** TBD
+- **Decision threshold:** TBD
+
+**Notes:** Add a brief description of the modeling approach, relevant feature choices, and the reasons this configuration currently ranks first.
+
+#### 2. Second Best Model — TBD
+
+- **Model:** TBD
+- **Dataset version:** TBD
+- **Feature set:** TBD
+- **Evaluation strategy:** TBD
+- **Main metrics:** TBD
+
+**Notes:** Describe its strengths and differences compared with the leading model.
+
+#### 3. Third Best Model — TBD
+
+- **Model:** TBD
+- **Dataset version:** TBD
+- **Feature set:** TBD
+- **Evaluation strategy:** TBD
+- **Main metrics:** TBD
+
+**Notes:** Describe its main characteristics and relevant trade-offs.
+
+> Model rankings should be based on comparable evaluation conditions. Results from different datasets, splitting strategies, or validation procedures should not be compared as if they came from the same experiment.
+
+---
+
+## 10. Final Model Training and Submission
+
+Once a model configuration has been selected, `src/run_final_training.py` can train the model using the complete training dataset and generate predictions for the competition test dataset.
+
+Model configurations are stored under:
+
+```text
+configs/models_for_train/
+```
+
+Example execution:
+
+```bash
+python -m src.run_final_training \
+    --config configs/models_for_train/example_model.yaml
+```
+
+The generated artifacts are stored under:
+
+```text
+outputs/submissions/
+```
+
+These include the trained model, submission CSV, and metadata associated with the training run.
+
+---
+
+## 11. Installation and Setup
+
+### Requirements
+
+- Python 3.10+
+- PostgreSQL
+- Git
+
+### Clone the repository
+
+```bash
+git clone https://github.com/PoppinElo/kaggle-I2A2-credit-risk.git
+cd kaggle-I2A2-credit-risk
+```
+
+### Create and activate a virtual environment
+
+```bash
+python -m venv .venv
+```
+
+Linux/macOS:
+
+```bash
+source .venv/bin/activate
+```
+
+Windows:
+
+```bash
+.venv\Scripts\activate
+```
+
+### Install dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### Configure the environment
+
+Create a `.env` file in the project root with the database connection settings required by the project.
+
+Configure PostgreSQL and ensure the database is accessible before running the data ingestion and retrieval workflows.
+
+Do not commit `.env` files or credentials to version control.
+
+### Prepare the data
+
+Place the competition files in `data/raw/`:
+
+```text
+data/raw/
+├── train.csv
+├── test_without_labels.csv
+└── sample_submission.csv
+```
+
+The raw files are local inputs and are not included in the repository.
+
+Use the ETL and database modules under `src/` to load and retrieve the data.
+
+---
+
+## 12. Dependencies
+
+Main dependencies are listed and version-pinned in `requirements.txt`.
+
+The project relies primarily on:
+
+- pandas and NumPy for data manipulation.
+- SQLAlchemy and psycopg2 for PostgreSQL integration.
+- scikit-learn for preprocessing, model development, and evaluation.
+- XGBoost for gradient boosting models.
+- MLflow for experiment tracking.
+- Matplotlib and Seaborn for visualization.
+- PyYAML for configuration management.
+- KaggleHub for Kaggle dataset access.
+
+---
+
+## 13. Reproducibility and Project Organization
+
+Several design principles guide the implementation:
+
+- **Configuration-driven workflows:** Dataset, experiment, and final training configurations are maintained separately from execution logic.
+- **Reusable components:** Shared preprocessing, model construction, data splitting, and tracking logic are centralized.
+- **Consistent model interfaces:** Different model families can be used through common experiment workflows.
+- **Versioned datasets:** Feature engineering changes are organized into explicit dataset versions.
+- **Experiment traceability:** Configurations, metrics, and artifacts are recorded through MLflow.
+- **Separation of source and generated artifacts:** Code and configurations are maintained in version control, while local datasets and generated outputs remain outside the repository.
+
+These principles make it easier to reproduce experiments, compare modeling approaches, and extend the project without introducing unnecessary dependencies between components.
+
+---
+
+## 14. Future Work
 
 Potential next steps include:
 
-- Systematic feature ablation and comparison of alternative encodings.
-- Further evaluation of classification thresholds.
-- Comparison with additional classification algorithms.
-- More robust uncertainty estimation for model comparisons.
-- Model calibration and probability evaluation.
-- Automated experiment execution and reporting.
-- Deployment and monitoring workflows for a future production setting.
+- Expanding the comparison of model families and hyperparameter configurations.
+- Evaluating feature engineering alternatives.
+- Improving probability calibration and decision-threshold selection.
+- Validating selected configurations on independent holdout data.
+- Refining the final model selection process.
+- Exploring additional monitoring and model reproducibility practices.
 
-## References
-
-- **Competition:** I2A2 Peru — Bank Credit Risk Evaluation, Kaggle, 2020.
-- **Experiment tracking:** MLflow.
-- **Data processing and modeling:** Python, pandas, PostgreSQL, and scikit-learn.
+---

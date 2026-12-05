@@ -1,6 +1,7 @@
 """Shared utilities for experiment scripts."""
 
 import json
+import re
 from pathlib import Path
 
 import mlflow
@@ -77,7 +78,6 @@ def save_json(data, path):
     """Save a dictionary as a JSON file."""
 
     path = Path(path)
-
     path.parent.mkdir(parents=True, exist_ok=True)
 
     with path.open("w", encoding="utf-8") as file:
@@ -86,4 +86,132 @@ def save_json(data, path):
             file,
             indent=4,
             ensure_ascii=False,
+        )
+
+
+def slugify(value):
+    """Convert a name into a normalized identifier."""
+
+    value = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(value))
+    value = value.lower()
+    value = re.sub(r"[^a-z0-9_-]+", "_", value)
+
+    return value.strip("_-")
+
+
+def get_model_configs(config):
+    """Extract and validate one or multiple model configurations."""
+
+    if "model" in config and "models" in config:
+        raise ValueError(
+            "Experiment configuration cannot contain both 'model' and 'models'."
+        )
+
+    if "model" in config:
+        model_configs = [config["model"]]
+    elif "models" in config:
+        model_configs = config["models"]
+    else:
+        raise ValueError(
+            "Experiment configuration must contain 'model' or 'models'."
+        )
+
+    if not isinstance(model_configs, list) or not model_configs:
+        raise ValueError("'models' must be a non-empty list.")
+
+    results = []
+    used_output_names = set()
+
+    for model_config in model_configs:
+
+        if not isinstance(model_config, dict):
+            raise ValueError("Each model configuration must be a dictionary.")
+
+        model_config = model_config.copy()
+
+        model_class = model_config.get("class")
+
+        if not model_class:
+            raise ValueError(
+                "Each model configuration must define a 'class'."
+            )
+
+        model_name = model_config.pop("name", model_class)
+        output_name = slugify(model_name)
+
+        if not output_name:
+            raise ValueError(
+                f"Model name '{model_name}' produces an empty output name."
+            )
+
+        if output_name in used_output_names:
+            raise ValueError(
+                f"Duplicate model output name: '{output_name}'."
+            )
+
+        used_output_names.add(output_name)
+
+        results.append(
+            {
+                "name": model_name,
+                "output_name": output_name,
+                "config": model_config,
+            }
+        )
+
+    return results
+
+
+def get_positive_probabilities(model, X):
+    """Return probabilities corresponding to the positive class (1)."""
+
+    if not hasattr(model, "predict_proba"):
+        raise ValueError(
+            "The model must implement predict_proba()."
+        )
+
+    probabilities = model.predict_proba(X)
+
+    if probabilities.ndim != 2 or probabilities.shape[1] != 2:
+        raise ValueError(
+            "predict_proba() must return a two-dimensional array "
+            "with exactly two probability columns."
+        )
+
+    classes = getattr(model, "classes_", None)
+
+    if classes is None or len(classes) != 2:
+        raise ValueError(
+            "The model must expose exactly two classes through classes_."
+        )
+
+    positive_class_indices = [
+        index
+        for index, class_label in enumerate(classes)
+        if class_label == 1
+    ]
+
+    if len(positive_class_indices) != 1:
+        raise ValueError(
+            "The model must contain exactly one positive class labeled 1."
+        )
+
+    return probabilities[:, positive_class_indices[0]]
+
+
+def validate_binary_target(y):
+    """Validate that the target contains only non-null binary labels 0 and 1."""
+
+    if y.isna().any():
+        raise ValueError(
+            "Target contains missing values. "
+            "Remove or handle them before running the experiment."
+        )
+
+    unique_values = set(y.unique())
+
+    if unique_values != {0, 1}:
+        raise ValueError(
+            "Target must contain exactly the binary classes {0, 1}. "
+            f"Found: {unique_values}."
         )

@@ -1,12 +1,14 @@
-"""Run stratified cross-validation for a configured model."""
+"""Run cross-validation for configured models."""
 
 import argparse
-import json
 from pathlib import Path
 
+import joblib
+import matplotlib.pyplot as plt
 import mlflow
 import numpy as np
 import pandas as pd
+
 from sklearn.metrics import (
     average_precision_score,
     balanced_accuracy_score,
@@ -16,16 +18,19 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import StratifiedKFold
 
+from src.experiments.splitting import build_cross_validation_splits
 from src.experiments.common import (
     configure_mlflow,
     create_model,
+    get_model_configs,
+    get_positive_probabilities,
     load_dataset_manifest,
     load_training_data,
     read_yaml,
     resolve_output_dir,
     save_json,
+    validate_binary_target,
 )
 from src.tracking import (
     build_dataset_metadata,
@@ -36,6 +41,9 @@ from src.tracking import (
     log_transformed_feature_names,
     log_transformed_features,
 )
+
+
+THRESHOLDS = np.round(np.arange(0.0, 1.01, 0.05), 2)
 
 
 def parse_args():
@@ -50,21 +58,9 @@ def parse_args():
     return parser.parse_args()
 
 
-def get_positive_probabilities(model, X):
-    """Return probabilities for the positive class."""
-    probabilities = model.predict_proba(X)
-
-    if probabilities.ndim != 2 or probabilities.shape[1] != 2:
-        raise ValueError(
-            "This experiment expects a binary classification model "
-            "whose predict_proba method returns two columns."
-        )
-
-    return probabilities[:, 1]
-
-
 def calculate_metrics(y_true, probabilities, threshold, beta):
     """Calculate classification metrics for a given threshold."""
+
     predictions = (probabilities >= threshold).astype(int)
 
     return {
@@ -91,106 +87,514 @@ def calculate_metrics(y_true, probabilities, threshold, beta):
     }
 
 
-def save_results(results, output_dir):
-    """Save fold metrics and summary."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+def calculate_threshold_metrics(y_true, probabilities, beta):
+    """Calculate precision, recall and F-beta for every threshold."""
 
-    fold_metrics = pd.DataFrame(results["fold_metrics"])
-    fold_metrics.to_csv(
-        output_dir / "fold_metrics.csv",
-        index=False,
+    results = []
+
+    for threshold in THRESHOLDS:
+        predictions = (probabilities >= threshold).astype(int)
+
+        results.append(
+            {
+                "threshold": float(threshold),
+                "precision": precision_score(
+                    y_true,
+                    predictions,
+                    zero_division=0,
+                ),
+                "recall": recall_score(
+                    y_true,
+                    predictions,
+                    zero_division=0,
+                ),
+                f"f{beta}_score": fbeta_score(
+                    y_true,
+                    predictions,
+                    beta=beta,
+                    zero_division=0,
+                ),
+            }
+        )
+
+    return results
+
+
+def summarize_threshold_metrics(threshold_metrics):
+    """Calculate mean and standard deviation across splits."""
+
+    dataframe = pd.DataFrame(threshold_metrics)
+
+    metrics = [
+        column
+        for column in dataframe.columns
+        if column not in ("split", "threshold")
+    ]
+
+    summary = (
+        dataframe
+        .groupby("threshold")[metrics]
+        .agg(["mean", "std"])
+        .reset_index()
     )
 
-    summary = {}
+    summary.columns = [
+        "_".join(str(part) for part in column if part)
+        if isinstance(column, tuple)
+        else column
+        for column in summary.columns
+    ]
+
+    return summary.fillna(0)
+
+
+def save_split_artifacts(
+    *,
+    model,
+    model_metadata,
+    output_dir,
+    split,
+    experiment_name,
+    split_metrics,
+):
+    """Save the fitted model and metadata for one split."""
+
+    split_dir = output_dir / "splits" / f"split_{split}"
+    split_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata = {
+        "experiment_name": experiment_name,
+        "split": split,
+        **model_metadata,
+        "split_metrics": split_metrics,
+    }
+
+    save_json(
+        metadata,
+        split_dir / "model_metadata.json",
+    )
+
+    joblib.dump(
+        model,
+        split_dir / "model.joblib",
+    )
+
+    return split_dir
+
+
+def save_results(results, output_dir):
+    """Save split metrics, threshold metrics and validation predictions."""
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    split_metrics = pd.DataFrame(results["split_metrics"])
+
+    split_metrics.to_csv(
+        output_dir / "split_metrics.csv",
+        index=False,
+    )
 
     metric_columns = [
         column
-        for column in fold_metrics.columns
-        if column != "fold"
+        for column in split_metrics.columns
+        if column != "split"
     ]
+
+    summary = {}
 
     for metric in metric_columns:
         summary[metric] = {
-            "mean": float(fold_metrics[metric].mean()),
-            "std": float(fold_metrics[metric].std()),
+            "mean": float(split_metrics[metric].mean()),
+            "std": float(split_metrics[metric].std()),
         }
 
-    save_json(summary, output_dir / "summary.json")
+        if pd.isna(summary[metric]["std"]):
+            summary[metric]["std"] = 0.0
 
-    results["oof_predictions"].to_csv(
-        output_dir / "oof_predictions.csv",
+    save_json(
+        summary,
+        output_dir / "summary.json",
+    )
+
+    threshold_metrics = pd.DataFrame(
+        results["threshold_metrics"]
+    )
+
+    threshold_metrics.to_csv(
+        output_dir / "threshold_metrics_by_split.csv",
         index=False,
     )
 
-    return summary
-
-
-def run_experiment(config):
-    experiment_config = config["experiment"]
-
-    dataset_manifest = load_dataset_manifest(
-        config["dataset"]["manifest"]
+    threshold_summary = summarize_threshold_metrics(
+        results["threshold_metrics"]
     )
 
-    dataframe, target = load_training_data(dataset_manifest)
-
-    # Build dataset metadata once for the complete experiment.
-    dataset_metadata = build_dataset_metadata(
-        dataframe=dataframe,
-        manifest=dataset_manifest,
+    threshold_summary.to_csv(
+        output_dir / "threshold_metrics_summary.csv",
+        index=False,
     )
 
-    dataset_feature_columns = dataset_metadata["feature_columns"]
+    results["validation_predictions"].to_csv(
+        output_dir / "validation_predictions.csv",
+        index=False,
+    )
 
-    model_config = config["model"]
+    return summary, threshold_summary
+
+
+def save_experiment_summary(summaries, output_dir):
+    """Save a comparison table for all models in the experiment."""
+
+    rows = []
+
+    for model_info in summaries:
+        row = {
+            "model_name": model_info["model_name"],
+            "model_class": model_info["model_class"],
+        }
+
+        for metric, values in model_info["summary"].items():
+            row[f"{metric}_mean"] = values["mean"]
+            row[f"{metric}_std"] = values["std"]
+
+        rows.append(row)
+
+    dataframe = pd.DataFrame(rows)
+
+    dataframe.to_csv(
+        output_dir / "cross_validation_summary.csv",
+        index=False,
+    )
+
+
+def plot_threshold_metrics(threshold_summary, beta, output_dir):
+    """Plot precision/recall and F-beta against threshold."""
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    thresholds = threshold_summary["threshold"].to_numpy()
+
+    # Precision and recall.
+    fig, ax = plt.subplots(figsize=(10, 6))
+
+    for metric in ("precision", "recall"):
+        mean = threshold_summary[f"{metric}_mean"].to_numpy()
+        std = threshold_summary[f"{metric}_std"].to_numpy()
+
+        ax.plot(
+            thresholds,
+            mean,
+            marker="o",
+            label=metric.capitalize(),
+        )
+
+        ax.fill_between(
+            thresholds,
+            np.clip(mean - std, 0, 1),
+            np.clip(mean + std, 0, 1),
+            alpha=0.15,
+        )
+
+    ax.set(
+        xlabel="Threshold",
+        ylabel="Score",
+        title="Precision and Recall vs Threshold",
+        xlim=(0, 1),
+        ylim=(0, 1),
+    )
+
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+
+    fig.savefig(
+        output_dir / "precision_recall_vs_threshold.png",
+        dpi=150,
+    )
+
+    plt.close(fig)
+
+    # F-beta.
+    metric = f"f{beta}_score"
+
+    mean = threshold_summary[f"{metric}_mean"].to_numpy()
+    std = threshold_summary[f"{metric}_std"].to_numpy()
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+
+    ax.plot(
+        thresholds,
+        mean,
+        marker="o",
+        label=f"F-beta (beta={beta})",
+    )
+
+    ax.fill_between(
+        thresholds,
+        np.clip(mean - std, 0, 1),
+        np.clip(mean + std, 0, 1),
+        alpha=0.2,
+    )
+
+    ax.set(
+        xlabel="Threshold",
+        ylabel="F-beta score",
+        title=f"F-beta vs Threshold (beta={beta})",
+        xlim=(0, 1),
+        ylim=(0, 1),
+    )
+
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+
+    fig.savefig(
+        output_dir / "fbeta_vs_threshold.png",
+        dpi=150,
+    )
+
+    plt.close(fig)
+
+
+def calculate_probability_bins(probabilities, y_true, edges):
+    """Calculate negative target rate and observation counts per bin."""
+
+    probabilities = np.asarray(probabilities)
+    y_true = np.asarray(y_true)
+
+    bin_indices = np.searchsorted(
+        edges[1:-1],
+        probabilities,
+        side="right",
+    )
+
+    n_bins = len(edges) - 1
+    results = []
+
+    for bin_index in range(n_bins):
+        mask = bin_indices == bin_index
+        count = int(mask.sum())
+
+        negative_rate = (
+            float((y_true[mask] == 0).mean())
+            if count > 0
+            else np.nan
+        )
+
+        results.append(
+            {
+                "bin": bin_index,
+                "lower_bound": float(edges[bin_index]),
+                "upper_bound": float(edges[bin_index + 1]),
+                "count": count,
+                "negative_rate": negative_rate,
+            }
+        )
+
+    return pd.DataFrame(results)
+
+
+def plot_probability_distribution(
+    probabilities,
+    y_true,
+    edges,
+    output_path,
+    title,
+):
+    """Plot negative target rate and marginal observation counts."""
+
+    bins = calculate_probability_bins(
+        probabilities,
+        y_true,
+        edges,
+    )
+
+    positions = np.arange(len(bins))
+
+    labels = [
+        f"[{row.lower_bound:.2f}, {row.upper_bound:.2f}"
+        + ("]" if index == len(bins) - 1 else ")")
+        for index, row in enumerate(bins.itertuples())
+    ]
+
+    fig, ax1 = plt.subplots(figsize=(13, 6))
+
+    ax1.bar(
+        positions,
+        bins["negative_rate"],
+        width=0.85,
+        color="indianred",
+        alpha=0.65,
+        label="Negative target rate (target=0)",
+        zorder=1,
+    )
+
+    ax1.set_ylabel("Negative target rate")
+    ax1.set_ylim(0, 1)
+
+    ax2 = ax1.twinx()
+
+    ax2.bar(
+        positions,
+        bins["count"],
+        width=0.40,
+        color="steelblue",
+        alpha=0.85,
+        label="Validation observations",
+        zorder=2,
+    )
+
+    ax2.set_ylabel("Number of observations")
+
+    ax1.set_xlabel("Probability interval")
+    ax1.set_title(title)
+
+    ax1.set_xticks(positions)
+    ax1.set_xticklabels(labels, rotation=45, ha="right")
+
+    ax1.grid(axis="y", alpha=0.3)
+
+    handles_1, labels_1 = ax1.get_legend_handles_labels()
+    handles_2, labels_2 = ax2.get_legend_handles_labels()
+
+    ax1.legend(
+        handles_1 + handles_2,
+        labels_1 + labels_2,
+        loc="upper right",
+    )
+
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=150)
+    plt.close(fig)
+
+    return bins
+
+
+def plot_validation_distributions(validation_predictions, output_dir):
+    """Plot probability distributions using all validation predictions."""
+
+    plot_dir = output_dir / "plots"
+    plot_dir.mkdir(parents=True, exist_ok=True)
+
+    probabilities = validation_predictions["probability"].to_numpy()
+    y_true = validation_predictions["target"].to_numpy()
+
+    uniform_edges = np.linspace(0, 1, 21)
+
+    uniform_bins = plot_probability_distribution(
+        probabilities=probabilities,
+        y_true=y_true,
+        edges=uniform_edges,
+        output_path=(
+            plot_dir / "negative_rate_by_probability_bins.png"
+        ),
+        title="Negative Target Rate by Probability Bins",
+    )
+
+    quantile_edges = np.quantile(
+        probabilities,
+        np.linspace(0, 1, 21),
+    )
+
+    quantile_edges = np.unique(quantile_edges)
+
+    if len(quantile_edges) < 2:
+        quantile_edges = np.array([0.0, 1.0])
+    else:
+        quantile_edges[0] = 0.0
+        quantile_edges[-1] = 1.0
+
+    quantile_bins = plot_probability_distribution(
+        probabilities=probabilities,
+        y_true=y_true,
+        edges=quantile_edges,
+        output_path=(
+            plot_dir / "negative_rate_by_probability_quantiles.png"
+        ),
+        title="Negative Target Rate by Probability Quantiles",
+    )
+
+    uniform_bins.to_csv(
+        output_dir / "probability_bins.csv",
+        index=False,
+    )
+
+    quantile_bins.to_csv(
+        output_dir / "probability_quantiles.csv",
+        index=False,
+    )
+
+
+def log_cv_configuration(cv_config, n_splits):
+    """Log cross-validation method and parameters to MLflow."""
+
+    mlflow.log_param(
+        "cv_method",
+        cv_config["method"],
+    )
+
+    mlflow.log_param(
+        "cv_n_splits",
+        n_splits,
+    )
+
+    for key, value in cv_config.get("params", {}).items():
+        mlflow.log_param(
+            f"cv_{key}",
+            str(value),
+        )
+
+
+def run_model_experiment(
+    *,
+    model_name,
+    model_config,
+    dataframe,
+    y,
+    dataset_feature_columns,
+    splits,
+    output_dir,
+    experiment_name,
+    threshold,
+    beta,
+):
+    """Run cross-validation for one configured model."""
+
     inputs = model_config.get("inputs")
 
     if not inputs:
         raise ValueError(
-            "The model configuration must define at least one input."
+            f"Model {model_name} must define at least one input."
         )
 
-    missing_columns = set(inputs + [target]) - set(dataframe.columns)
+    missing_columns = (
+        set(inputs) | {y.name}
+    ) - set(dataframe.columns)
 
     if missing_columns:
         raise ValueError(
-            f"Columns not found in the dataset: {sorted(missing_columns)}"
+            f"Model {model_name} requires missing columns: "
+            f"{sorted(missing_columns)}"
         )
 
     X = dataframe[inputs]
-    y = dataframe[target]
 
-    cv_config = config["cross_validation"]
+    split_metrics = []
+    threshold_metrics = []
+    validation_predictions = []
+    split_feature_names = {}
 
-    n_splits = cv_config.get("n_splits", 5)
-
-    splitter = StratifiedKFold(
-        n_splits=n_splits,
-        shuffle=cv_config.get("shuffle", True),
-        random_state=cv_config.get("random_state", 42),
-    )
-
-    threshold = config.get("threshold", 0.5)
-    beta = config.get("beta", 2.0)
-
-    # Register dataset and experiment-level information.
-    log_dataset_metadata(dataset_metadata)
-
+    mlflow.log_param("model_name", model_name)
     mlflow.log_param("model_class", model_config["class"])
-    mlflow.log_param("n_splits", n_splits)
     mlflow.log_param("threshold", threshold)
     mlflow.log_param("beta", beta)
-    mlflow.log_param("inputs", json.dumps(inputs))
+    mlflow.log_param("inputs", str(inputs))
+    mlflow.log_param("n_splits", len(splits))
+
     mlflow.log_params(model_config.get("params", {}))
 
-    fold_metrics = []
-    fold_feature_names = {}
-    first_model_metadata = None
-
-    oof_probabilities = np.full(len(dataframe), np.nan)
-
-    for fold, (train_indices, validation_indices) in enumerate(
-        splitter.split(X, y),
+    for split, (train_indices, validation_indices) in enumerate(
+        splits,
         start=1,
     ):
         X_train = X.iloc[train_indices]
@@ -207,7 +611,9 @@ def run_experiment(config):
             X_validation,
         )
 
-        oof_probabilities[validation_indices] = probabilities
+        predictions = (
+            probabilities >= threshold
+        ).astype(int)
 
         metrics = calculate_metrics(
             y_validation,
@@ -216,32 +622,69 @@ def run_experiment(config):
             beta,
         )
 
-        metrics["fold"] = fold
-        fold_metrics.append(metrics)
+        metrics["split"] = split
+        split_metrics.append(metrics)
 
-        # Extract metadata from the fitted model.
+        fold_threshold_metrics = calculate_threshold_metrics(
+            y_validation,
+            probabilities,
+            beta,
+        )
+
+        for row in fold_threshold_metrics:
+            row["split"] = split
+            threshold_metrics.append(row)
+
+        validation_predictions.append(
+            pd.DataFrame(
+                {
+                    "split": split,
+                    "sample_index": validation_indices,
+                    "target": y_validation.to_numpy(),
+                    "probability": probabilities,
+                    "prediction": predictions,
+                }
+            )
+        )
+
         model_metadata = build_model_metadata(
             model_name=model_config["class"],
             model=model,
             dataset_feature_columns=dataset_feature_columns,
         )
 
-        if first_model_metadata is None:
-            first_model_metadata = model_metadata
-
         transformed_feature_names = get_transformed_feature_names(
             model
         )
 
-        fold_feature_names[fold] = transformed_feature_names
+        split_feature_names[split] = transformed_feature_names
 
-        # Register fold-level information.
+        split_dir = save_split_artifacts(
+            model=model,
+            model_metadata=model_metadata,
+            output_dir=output_dir,
+            split=split,
+            experiment_name=experiment_name,
+            split_metrics={
+                **metrics,
+                "train_samples": len(train_indices),
+                "validation_samples": len(validation_indices),
+            },
+        )
+
         with mlflow.start_run(
-            run_name=f"{experiment_config['name']}_fold_{fold}",
+            run_name=f"{model_name}_split_{split}",
             nested=True,
         ):
-            mlflow.log_param("fold", fold)
+            mlflow.log_param("model_alias", model_name)
+            mlflow.log_param("split", split)
             mlflow.log_param("threshold", threshold)
+            mlflow.log_param("beta", beta)
+            mlflow.log_param("train_samples", len(train_indices))
+            mlflow.log_param(
+                "validation_samples",
+                len(validation_indices),
+            )
 
             mlflow.log_params(model_config.get("params", {}))
 
@@ -260,59 +703,204 @@ def run_experiment(config):
                 {
                     key: value
                     for key, value in metrics.items()
-                    if key != "fold"
+                    if key != "split"
                 }
             )
 
+            mlflow.log_artifacts(
+                str(split_dir),
+                artifact_path="split",
+            )
+
         print(
-            f"Fold {fold}: "
+            f"{model_name} | Split {split}: "
             f"average_precision={metrics['average_precision']:.5f}"
         )
 
-    oof_predictions = pd.DataFrame(
-        {
-            "target": y.to_numpy(),
-            "probability": oof_probabilities,
-            "prediction": (
-                oof_probabilities >= threshold
-            ).astype(int),
-        }
-    )
-
-    output_dir = resolve_output_dir(
-        config,
-        "outputs/cross_validation",
+    validation_predictions = pd.concat(
+        validation_predictions,
+        ignore_index=True,
     )
 
     results = {
-        "fold_metrics": fold_metrics,
-        "oof_predictions": oof_predictions,
+        "split_metrics": split_metrics,
+        "threshold_metrics": threshold_metrics,
+        "validation_predictions": validation_predictions,
     }
 
-    summary = save_results(results, output_dir)
-
-    # Register representative model metadata at parent-run level.
-    if first_model_metadata is not None:
-        log_model_metadata(
-            model_name=model_config["class"],
-            metadata=first_model_metadata,
-        )
-
-    # Register transformed features from all folds.
-    log_transformed_features(
-        model_name=model_config["class"],
-        fold_feature_names=fold_feature_names,
+    summary, threshold_summary = save_results(
+        results,
+        output_dir,
     )
 
-    # Register aggregate metrics.
-    for metric, values in summary.items():
-        mlflow.log_metric(f"{metric}_mean", values["mean"])
-        mlflow.log_metric(f"{metric}_std", values["std"])
+    plot_threshold_metrics(
+        threshold_summary=threshold_summary,
+        beta=beta,
+        output_dir=output_dir / "plots",
+    )
 
-    # Register experiment artifacts.
+    plot_validation_distributions(
+        validation_predictions=validation_predictions,
+        output_dir=output_dir,
+    )
+
+    log_transformed_features(
+        model_name=model_name,
+        split_feature_names=split_feature_names,
+    )
+
+    for metric, values in summary.items():
+        mlflow.log_metric(
+            f"{metric}_mean",
+            values["mean"],
+        )
+
+        mlflow.log_metric(
+            f"{metric}_std",
+            values["std"],
+        )
+
+    for row in threshold_summary.to_dict(orient="records"):
+        step = int(round(row["threshold"] * 100))
+
+        for metric in ("precision", "recall", f"f{beta}_score"):
+            mlflow.log_metric(
+                f"{metric}_mean_by_threshold",
+                row[f"{metric}_mean"],
+                step=step,
+            )
+
+            mlflow.log_metric(
+                f"{metric}_std_by_threshold",
+                row[f"{metric}_std"],
+                step=step,
+            )
+
     mlflow.log_artifacts(str(output_dir))
 
     return summary
+
+
+def run_experiment(config):
+    """Run cross-validation for one or multiple models."""
+
+    experiment_config = config["experiment"]
+
+    dataset_manifest = load_dataset_manifest(
+        config["dataset"]["manifest"]
+    )
+
+    dataframe, target = load_training_data(dataset_manifest)
+
+    dataset_metadata = build_dataset_metadata(
+        dataframe=dataframe,
+        manifest=dataset_manifest,
+    )
+
+    dataset_feature_columns = dataset_metadata["feature_columns"]
+
+    y = dataframe[target]
+    validate_binary_target(y)
+
+    cv_config = config["cross_validation"]
+
+    splits = build_cross_validation_splits(
+        y=y,
+        config=cv_config,
+    )
+
+    n_splits = len(splits)
+
+    if n_splits == 0:
+        raise ValueError(
+            "Cross-validation did not generate any splits."
+        )
+
+    threshold = config.get("threshold", 0.5)
+    beta = config.get("beta", 2.0)
+
+    base_output_dir = resolve_output_dir(
+        config,
+        Path("outputs/cross_validation") / experiment_config["name"],
+    )
+
+    base_output_dir.mkdir(parents=True, exist_ok=True)
+
+    log_dataset_metadata(dataset_metadata)
+    log_cv_configuration(cv_config, n_splits)
+
+    model_configs = get_model_configs(config)
+
+    experiment_summaries = []
+
+    for model_info in model_configs:
+        model_name = model_info["name"]
+        output_name = model_info["output_name"]
+        model_config = model_info["config"]
+
+        output_dir = base_output_dir / output_name
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        print(f"\n{'=' * 60}")
+        print(f"Running model: {model_name}")
+        print(f"{'=' * 60}")
+
+        with mlflow.start_run(
+            run_name=model_name,
+            nested=True,
+        ):
+            mlflow.log_param(
+                "model_output_name",
+                output_name,
+            )
+
+            summary = run_model_experiment(
+                model_name=model_name,
+                model_config=model_config,
+                dataframe=dataframe,
+                y=y,
+                dataset_feature_columns=dataset_feature_columns,
+                splits=splits,
+                output_dir=output_dir,
+                experiment_name=experiment_config["name"],
+                threshold=threshold,
+                beta=beta,
+            )
+
+        experiment_summaries.append(
+            {
+                "model_name": model_name,
+                "model_class": model_config["class"],
+                "summary": summary,
+            }
+        )
+
+    save_experiment_summary(
+        summaries=experiment_summaries,
+        output_dir=base_output_dir,
+    )
+
+    mlflow.log_artifact(
+        str(base_output_dir / "cross_validation_summary.csv")
+    )
+
+    return {
+        item["model_name"]: item["summary"]
+        for item in experiment_summaries
+    }
+
+
+def print_summary(summary):
+    """Print cross-validation metrics."""
+
+    print("\nCross-validation summary")
+
+    for metric, values in summary.items():
+        print(
+            f"{metric}: "
+            f"{values['mean']:.5f} "
+            f"+/- {values['std']:.5f}"
+        )
 
 
 def main():
@@ -329,16 +917,14 @@ def main():
     with mlflow.start_run(
         run_name=f"{experiment_name}_cross_validation"
     ):
-        summary = run_experiment(config)
+        summaries = run_experiment(config)
 
-    print("\nCross-validation summary")
+    for model_name, summary in summaries.items():
+        print(f"\n{'=' * 60}")
+        print(f"Model: {model_name}")
+        print(f"{'=' * 60}")
 
-    for metric, values in summary.items():
-        print(
-            f"{metric}: "
-            f"{values['mean']:.5f} "
-            f"+/- {values['std']:.5f}"
-        )
+        print_summary(summary)
 
 
 if __name__ == "__main__":
