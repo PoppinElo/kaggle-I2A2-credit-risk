@@ -7,6 +7,8 @@ from sklearn.preprocessing import MinMaxScaler, StandardScaler
 from src.models.definitions.logistic_regression import LogisticRegressionModel
 from src.models.definitions.random_forest import RandomForestModel
 from src.models.definitions.xgboost import XGBoostModel
+from src.models.definitions.catboost import CatBoostModel
+
 from src.models.preprocessing import build_one_hot_encoder
 
 from src.models.definitions.weird_logistic_regression import (
@@ -17,6 +19,7 @@ MODEL_REGISTRY = {
     "LogisticRegressionModel": LogisticRegressionModel,
     "RandomForestModel": RandomForestModel,
     "XGBoostModel": XGBoostModel,
+    "CatBoostModel": CatBoostModel,
 
     "WeirdLogisticRegressionModel": WeirdLogisticRegressionModel,
 }

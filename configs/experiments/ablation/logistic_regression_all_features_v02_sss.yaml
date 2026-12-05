@@ -1,5 +1,5 @@
 experiment:
-  name: logistic_regression_all_features_v02
+  name: logistic_regression_all_features_v02_sss
   description: >
     Backward feature ablation for logistic regression using all numerical,
     ordinal and binary features available in processed_v02.

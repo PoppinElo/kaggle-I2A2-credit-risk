@@ -28,3 +28,17 @@ def build_xgboost(params=None):
     params = params or {}
 
     return XGBClassifier(**params)
+
+
+def build_catboost(params=None):
+
+    try:
+        from catboost import CatBoostClassifier
+    except ImportError as exc:
+        raise ImportError(
+            "CatBoost no está instalado. Instala la dependencia catboost."
+        ) from exc
+
+    params = params or {}
+
+    return CatBoostClassifier(**params)
